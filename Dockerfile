@@ -15,6 +15,9 @@
 ########################################
 
 ARG SNAPPIER_SERVER_VERSION=2.0.6-24
+# Upstream download root. Stable builds use files/; the beta channel (the `beta`
+# branch and beta-v* tags) passes https://snappierserver.app/betaFiles instead.
+ARG SNAPPIER_DOWNLOAD_BASE=https://snappierserver.app/files
 ARG USE_HOST_FFMPEG=false
 
 ########################################
@@ -209,6 +212,7 @@ FROM runtime-${USE_HOST_FFMPEG} AS final
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG SNAPPIER_SERVER_VERSION
+ARG SNAPPIER_DOWNLOAD_BASE
 ARG TARGETARCH
 
 # Map Docker's TARGETARCH (amd64/arm64) to Snappier's artifact arch (linux-x64/linux-arm64).
@@ -235,7 +239,7 @@ RUN mkdir -p /logs /root/SnappierServer/epg /root/SnappierServer /opt/certs
 RUN set -eux; \
   SNAPPIER_ARCH="$(cat /tmp/snappier_arch)"; \
   ZIP_NAME="snappier-server-cli-v${SNAPPIER_SERVER_VERSION}-${SNAPPIER_ARCH}.zip"; \
-  BASE_URL="https://snappierserver.app/files/v${SNAPPIER_SERVER_VERSION}"; \
+  BASE_URL="${SNAPPIER_DOWNLOAD_BASE}/v${SNAPPIER_SERVER_VERSION}"; \
   echo "Downloading SnappierServer from: ${BASE_URL}/${ZIP_NAME}"; \
   curl -fsSL -o "/tmp/${ZIP_NAME}" "${BASE_URL}/${ZIP_NAME}"; \
   curl -fsSL -o "/tmp/${ZIP_NAME}.sha256" "${BASE_URL}/${ZIP_NAME}.sha256"; \
@@ -252,6 +256,7 @@ RUN set -eux; \
   { \
     echo "version=${SNAPPIER_SERVER_VERSION}"; \
     echo "arch=${SNAPPIER_ARCH}"; \
+    case "${SNAPPIER_DOWNLOAD_BASE}" in */betaFiles) echo "channel=beta" ;; *) echo "channel=stable" ;; esac; \
     echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
   } > /opt/SnappierServer/.artifact_info
 

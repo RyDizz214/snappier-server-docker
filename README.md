@@ -232,6 +232,26 @@ your recordings** — don't do it unless you mean it.
 ## Advanced
 
 <details>
+<summary>Try the beta channel (pre-release)</summary>
+
+Each upstream Snappier beta is published automatically as a pre-release image:
+the same image as `latest`, with the beta Snappier CLI inside. To try it, add
+this to `.env` (or use `beta-<version>` to pin one build):
+
+```bash
+SNAPPIER_IMAGE_TAG=beta
+```
+
+then run `docker compose pull && docker compose up -d`. To go back, remove the
+line (or set `SNAPPIER_IMAGE_TAG=latest`) and run the same commands. Betas may
+be unstable; each one's notes are on the GitHub pre-releases.
+
+The `beta` branch holds the beta build source. Building it yourself needs the
+two values in its `beta.version` file passed as `--build-arg`s.
+
+</details>
+
+<details>
 <summary>Build the image yourself instead of pulling from GHCR</summary>
 
 ```bash
