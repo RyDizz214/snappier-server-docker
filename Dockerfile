@@ -11,10 +11,10 @@
 #   docker compose build                                    # built-in ffmpeg, native arch
 #   docker compose build --build-arg USE_HOST_FFMPEG=true   # host ffmpeg (x86-64 only)
 #   docker buildx build --platform linux/amd64,linux/arm64 \
-#     --push -t ghcr.io/<you>/snappier-server:2.0.6-24 .       # multi-arch publish
+#     --push -t ghcr.io/<you>/snappier-server:2.0.7-15 .       # multi-arch publish
 ########################################
 
-ARG SNAPPIER_SERVER_VERSION=2.0.6-24
+ARG SNAPPIER_SERVER_VERSION=2.0.7-15
 # Upstream download root. Stable builds use files/; the beta channel (the `beta`
 # branch and beta-v* tags) passes https://snappierserver.app/betaFiles instead.
 ARG SNAPPIER_DOWNLOAD_BASE=https://snappierserver.app/files
