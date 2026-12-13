@@ -10,6 +10,18 @@ where practical (image `2.0.2` ships CLI `2.0.2-11`); from 2.0.4 onward the
 image version matches the CLI version exactly, so image `2.0.4-9` ships CLI
 `2.0.4-9`.
 
+## [2.0.7-15] — 2026-12-13
+
+Tracks upstream's 2.0.7 CLI. Nothing in this image changed besides the CLI.
+
+### Changed
+
+- Bundled Snappier Server CLI **2.0.7-15** (from 2.0.6-24). The release
+  contains upstream changes that were not visible in the options, settings or
+  `--help` output. `--check-config` gives the same result on an existing
+  configuration, and `config.json` is not modified on upgrade.
+- FFmpeg stays at **9.0.1**, on Ubuntu 26.04 LTS.
+
 ## [2.0.6-24] — 2026-11-16
 
 Tracks upstream's 2.0.6 CLI. Nothing in this image changed besides the CLI.
@@ -353,6 +365,7 @@ watch progress point at. Worth knowing:
 - Timezone is no longer forced.
 - `schedules.json` and `server.log` mounts were consolidated.
 
+[2.0.7-15]: https://github.com/RyDizz214/snappier-server-docker/releases/tag/v2.0.7-15
 [2.0.6-24]: https://github.com/RyDizz214/snappier-server-docker/releases/tag/v2.0.6-24
 [2.0.6-17]: https://github.com/RyDizz214/snappier-server-docker/releases/tag/v2.0.6-17
 [2.0.5-9]: https://github.com/RyDizz214/snappier-server-docker/releases/tag/v2.0.5-9
