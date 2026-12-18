@@ -16,6 +16,12 @@ LTS**. See
 [CHANGELOG.md](CHANGELOG.md) for what changed and for upgrade notes — 2.0.0
 renames `CATCHUP_BUFFER_SECONDS` to `CATCHUP_BUFFER_MINUTES`.
 
+Image versions follow upstream Snappier Server versioning: the image tag is the
+version of the CLI inside it, with no numbers or suffixes added by this
+project. A fix to this image alone is released under the current version, so
+pulling the same tag again can bring a rebuilt image; CHANGELOG.md lists each
+rebuild and its date.
+
 ---
 
 ## Install (5 minutes)
@@ -111,7 +117,7 @@ Edit `.env` and uncomment / fill in these:
 | Your IPTV provider's EPG (TV guide)   | `EPG_URLS_JSON=[{...}]` *(see comments in example.env)*     |
 | Push notifications on your phone      | `PUSHOVER_USER_KEY=…` and `PUSHOVER_APP_TOKEN=…`            |
 | Commercial skipping on recordings     | `ENABLE_COMSKIP=true` *(CPU-heavy; takes minutes per recording)* |
-| Longer catch-up safety margin         | `CATCHUP_BUFFER_MINUTES=10` *(default is 5)*                 |
+| Longer catch-up safety margin         | `CATCHUP_BUFFER_MINUTES=10` *(default is 5; has no effect on CLI 2.0.7 and later, see the CHANGELOG)* |
 | Posters & descriptions in notifications | `TMDB_API_KEY=…` *(free key from themoviedb.org; enriches notification messages only — Snappier still records fine without it)* |
 
 After any change to `.env`, restart:

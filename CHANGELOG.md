@@ -5,14 +5,19 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Version numbers track the bundled Snappier Server CLI. Up to 2.0.2 they did so
-where practical (image `2.0.2` ships CLI `2.0.2-11`); from 2.0.4 onward the
-image version matches the CLI version exactly, so image `2.0.4-9` ships CLI
-`2.0.4-9`.
+Version numbers follow upstream Snappier Server versioning. Up to 2.0.2 they
+tracked the bundled CLI where practical (image `2.0.2` ships CLI `2.0.2-11`);
+from 2.0.4 onward the image version is the CLI version exactly, so image
+`2.0.4-9` ships CLI `2.0.4-9`. This project adds no version numbers or suffixes
+of its own. A fix to this image alone, with the CLI unchanged, is released under
+the current version: its image is rebuilt and the fix is listed in that
+version's entry with the rebuild date.
 
-## [2.0.7-15] — 2026-12-13
+## [2.0.7-15] — 2026-12-13, image rebuilt 2026-12-17
 
-Tracks upstream's 2.0.7 CLI. Nothing in this image changed besides the CLI.
+Tracks upstream's 2.0.7 CLI. The image was rebuilt on 2026-12-17, with the CLI
+unchanged, to fix this image's notification and metadata scripts for a change
+in how CLI 2.0.7 downloads (see Fixed).
 
 ### Changed
 
@@ -21,6 +26,40 @@ Tracks upstream's 2.0.7 CLI. Nothing in this image changed besides the CLI.
   `--help` output. `--check-config` gives the same result on an existing
   configuration, and `config.json` is not modified on upgrade.
 - FFmpeg stays at **9.0.1**, on Ubuntu 26.04 LTS.
+
+### Fixed (image rebuilt 2026-12-17)
+
+- **Notifications and recording metadata matched the wrong airing.** CLI
+  2.0.7 hands ffmpeg a local relay address instead of the provider's stream
+  URL, so the provider, stream ID and air time this image read from that URL
+  were gone for every recording. Lookups fell back to the title alone and could
+  land on another channel's airing. A catch-up of *The Five* on FOX News (22:00
+  UTC) was stored with AFN's 19:00 airing and AFN's logo, and had no end time.
+  The stream is now identified from the channel name the recording was made
+  under (the filename and the CLI's own `.ts.meta.json`), and the programme
+  times in the filename are used as its air window. A name that several EPG
+  channels share is only accepted when exactly one of them airs the title in
+  that window.
+- **Any EPG match outside the recording's own air window is discarded**, from
+  any lookup path. The Snappier API's title search returns the first channel
+  carrying a title, not the one recorded. When the match is discarded, the
+  recording's `.mkv.meta.json` is written from the CLI's own sidecar instead of
+  being skipped.
+- **The commercial-detection notification had no description**, only a bare
+  📝. It now uses the same channel-scoped lookup, then the recording's own
+  `.meta.json`. A notification with no description at all no longer shows the
+  📝 line.
+- `metadata_fixer` uses the same channel-name lookup when it fills in a missing
+  description.
+
+### Known limitations
+
+- The +5-minute catch-up buffer (`CATCHUP_BUFFER_MINUTES`) and `-readrate 0`
+  in `ffmpeg-wrapper.sh` no longer apply on CLI 2.0.7. Both rewrote the
+  provider's timeshift URL, which ffmpeg no longer sees. Catch-ups are the
+  programme's exact length again. Download speed is unaffected; the relay
+  already downloads at full speed. Upstream's `recording_padding_*` settings
+  cover live recordings only.
 
 ## [2.0.6-24] — 2026-11-16
 
