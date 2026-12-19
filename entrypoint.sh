@@ -33,11 +33,6 @@ NOTIFICATION_HTTP_PORT="${NOTIFICATION_HTTP_PORT:-9080}"
 NOTIFICATION_BIND="${NOTIFICATION_BIND:-0.0.0.0}"
 NOTIFICATION_SSE_PATH="${NOTIFICATION_SSE_PATH:-/events}"
 
-# HTTPS upgrade configuration
-# Hosts that are safe to use HTTP (won't be upgraded to HTTPS)
-ALLOW_HTTP_HOSTS="${ALLOW_HTTP_HOSTS:-localhost,127.0.0.1,snappier-server,cf.dizzplays.now}"
-export ALLOW_HTTP_HOSTS
-
 # Health monitor helpers
 HEALTH_INTERVAL_SEC="${HEALTH_INTERVAL_SEC:-30}"
 HEALTH_ENDPOINT="${HEALTH_ENDPOINT:-/serverStats}"
@@ -72,17 +67,56 @@ CONFIG_FILE="/root/SnappierServer/config.json"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
   echo '{}' > "${CONFIG_FILE}"
 fi
-if [[ -n "${SNAPPIER_API_TOKEN}" ]]; then
-  SNAPPIER_API_TOKEN="${SNAPPIER_API_TOKEN}" python3 -c "
-import json, os, sys
-cfg = {}
+# If it cannot be parsed, bring back the copy from the last good start. Writing
+# a fresh file here would quietly drop every other setting, and leaving it would
+# make the CLI refuse to start. The copy lives in logs/ because config.json is
+# mounted as a single file.
+CONFIG_BACKUP="/root/SnappierServer/logs/.config.json.last-good"
+SNAPPIER_API_TOKEN="${SNAPPIER_API_TOKEN}" python3 - "${CONFIG_FILE}" "${CONFIG_BACKUP}" <<'PY' || log "WARN: config.json check failed"
+import json, os, shutil, sys, time
+path, backup = sys.argv[1:3]
+
+def say(msg):
+    print(f"[entrypoint] {msg}", flush=True)
+
+def load(p):
+    with open(p, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise ValueError("not a JSON object")
+    return cfg
+
+def private_write(p, text):
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(p, 0o600)
+
 try:
-    with open(sys.argv[1]) as f: cfg = json.load(f)
-except: pass
-cfg['api_token'] = os.environ['SNAPPIER_API_TOKEN']
-with open(sys.argv[1],'w') as f: json.dump(cfg, f, indent=2)
-" "${CONFIG_FILE}" 2>/dev/null && log "API token written to config.json" || log "WARN: failed to write API token"
-fi
+    cfg, dirty = load(path), False
+except ValueError as e:
+    say(f"ERROR: config.json is not valid JSON ({e})")
+    with open(path, encoding="utf-8", errors="replace") as f:
+        private_write(f"{backup}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}", f.read())
+    try:
+        cfg, dirty = load(backup), True
+        say("Restored config.json from the last good copy; the broken file is kept in logs/")
+    except (OSError, ValueError):
+        if os.path.getsize(path):
+            say("ERROR: no good copy to restore; leaving config.json as it is")
+            raise SystemExit
+        cfg, dirty = {}, True  # an empty file made for the mount: first start
+
+token = os.environ.get("SNAPPIER_API_TOKEN")
+if token and cfg.get("api_token") != token:
+    cfg["api_token"], dirty = token, True
+    say("API token written to config.json")
+text = json.dumps(cfg, indent=2)
+if dirty:
+    with open(path, "w", encoding="utf-8") as f:  # in place: a mounted file cannot be replaced
+        f.write(text)
+private_write(backup, text)
+PY
 
 # -----------------------------
 # Pretty banner
@@ -247,7 +281,14 @@ build_args () {
   if [[ "${ENABLE_EPG,,}" == "1" || "${ENABLE_EPG,,}" == "true" ]]; then
     ARGS+=( -e )
     if [[ -n "${EPG_URLS_JSON}" ]]; then
-      ARGS+=( -m "${EPG_URLS_JSON}" )
+      # The URLs carry the provider logins, and arguments are readable by every
+      # user on the host. -m only seeds a config.json without sources (the CLI
+      # ignores it otherwise), so pass it only then.
+      if python3 -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1])).get("epg_urls"))' "${CONFIG_FILE}" 2>/dev/null; then
+        log "EPG sources: using the ones in config.json"
+      else
+        ARGS+=( -m "${EPG_URLS_JSON}" )
+      fi
     elif [[ -n "${EPG_URL}" ]]; then
       ARGS+=( -u "${EPG_URL}" )
     fi
@@ -361,7 +402,10 @@ export PKG_NODE_OPTIONS="--max-old-space-size=16384"
 export NODE_OPTIONS="--max-old-space-size=16384"
 export UV_V8_OPTIONS="--max-old-space-size=16384"
 
-log "Launching: ${SNAPPIER_BIN} ${ARGS[*]}"
+log "Launching: ${SNAPPIER_BIN} $(printf '%s ' "${ARGS[@]}" | sed -E 's/((username|password)=)[^&"[:space:]]*/\1***/g')"
+
+# Guide downloads cut off by an earlier stop; the CLI never resumes or removes them
+find /root/SnappierServer/epg -maxdepth 1 -type f -name 'epg.xml.*.part' -mmin +60 -delete 2>/dev/null || true
 cd /opt/SnappierServer
 
 # Filter noisy lines from container stdout to keep docker logs clean:

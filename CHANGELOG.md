@@ -13,7 +13,7 @@ of its own. A fix to this image alone, with the CLI unchanged, is released under
 the current version: its image is rebuilt and the fix is listed in that
 version's entry with the rebuild date.
 
-## [2.0.7-15] — 2026-12-13, image rebuilt 2026-12-17
+## [2.0.7-15] — 2026-12-13, image rebuilt 2026-12-17 and 2026-12-19
 
 Tracks upstream's 2.0.7 CLI. The image was rebuilt on 2026-12-17, with the CLI
 unchanged, to fix this image's notification and metadata scripts for a change
@@ -51,6 +51,45 @@ in how CLI 2.0.7 downloads (see Fixed).
   📝 line.
 - `metadata_fixer` uses the same channel-name lookup when it fills in a missing
   description.
+
+### Fixed (image rebuilt 2026-12-19)
+
+- **A live recording that gets no video is now reported.** CLI 2.0.7 retries by
+  itself and then finishes normally, so a refused stream gave "Recording
+  Started" and nothing else. New: *Recording Interrupted* (the source dropped,
+  or still sends nothing after two tries), *Recording Resumed*, *Recording
+  Failed* (nothing was recorded) and *Recording Ended Early* (dropped and never
+  came back). At most three interruptions are sent per recording.
+- **Every part of an interrupted recording gets its completion**, marked
+  "(part 2)" and so on. Only the first part was announced.
+- **A cancelled recording is no longer announced as complete.** The part saved
+  before the cancel is reported as such.
+- **Notifications survive a Pushover or VPN outage.** They were counted as sent
+  and lost. They now wait in order for up to two hours and carry the time of
+  the event. They do not survive recreating the container.
+- **Notifications no longer stop for good** after one failed call to the
+  Snappier API while a schedule is being cleaned up.
+- A recording without commercials is no longer reported as a failed commercial
+  detection.
+- *Recording Started* shows the start time of a scheduled recording, not its
+  end time, and descriptions are no longer cut to their first line.
+- *Recording Scheduled* no longer shows the description of another day's airing.
+- A provider that refuses the default `python-requests` User-Agent is loaded
+  into the channel lookup, and names shared by several providers are resolved
+  within the provider that was recorded.
+- `config.json` is restored from a copy of the last good start (kept in `logs/`,
+  readable by root only) when it cannot be parsed. Every setting except the API
+  token was lost.
+- The metadata file of a recording still waiting for its source is kept, and one
+  unreadable metadata file no longer stops the others from being handled.
+
+### Changed (image rebuilt 2026-12-19)
+
+- The server starts about 25 seconds sooner: a scan whose result nothing used
+  has been removed from the notification service.
+- EPG source URLs are no longer passed on the command line once `config.json`
+  has them, and logins are masked in the start-up log.
+- Partial guide downloads left by an earlier stop are deleted at start.
 
 ### Known limitations
 
