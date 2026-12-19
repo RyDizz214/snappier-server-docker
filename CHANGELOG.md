@@ -44,7 +44,7 @@ in how CLI 2.0.7 downloads (see Fixed).
   stays connected but stops sending (about half a minute is lost), or when it drops
   in the last minute of a recording (no new part is started that late). The
   "Recording Complete" message now tells how much video is missing, also for a
-  catch-up that was cut off.
+  catch-up that was cut off. Live gaps count from 25 seconds.
 - **A stream that reconnects at once is no longer called "ended early".** The CLI
   does not log such a reconnect.
 - **Less memory.** The scripts keep the guide compressed: about 200 MB instead

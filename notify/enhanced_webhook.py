@@ -1026,7 +1026,8 @@ def _missing_seconds(payload, path, seconds):
     last minute of a recording, or when a catch-up is cut off. A recording in several parts has
     had its own messages."""
     _, start, end = _recording_window(path)
-    if payload.get("recorded_from") != "window":  # a live recording; "window" is a catch-up
+    catchup = payload.get("recorded_from") == "window"
+    if not catchup:
         start = _as_int(payload.get("recorded_from"))
     if not seconds or not start or not end or payload.get("cancelled") or payload.get("part"):
         return 0
@@ -1034,7 +1035,9 @@ def _missing_seconds(payload, path, seconds):
         return 0
     expected = min(end, time.time()) - start
     missing = expected - seconds
-    return missing if missing >= max(30, expected * 0.02) else 0
+    # A silent live source costs 30 s or more, however long the programme is. Providers cut
+    # catch-ups less exactly.
+    return missing if missing >= (max(60, expected * 0.02) if catchup else 25) else 0
 
 @app.post('/notify')
 async def notify(request: Request):

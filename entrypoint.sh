@@ -265,7 +265,7 @@ keep_reminders () {
   if [[ -f "$file" && ! -L "$file" ]]; then
     mv "$file" "$kept" || return 0   # somebody mounts it already
   fi
-  [[ -e "$kept" ]] || : >"$kept"
+  [[ -s "$kept" ]] || echo '{}' >"$kept"   # an empty file is logged as an error; a list would lose them
   ln -sfn "$kept" "$file"
 }
 
