@@ -31,11 +31,13 @@ except ImportError:
 
 REFRESH_INTERVAL_SEC = int(os.environ.get("XTREAM_CACHE_REFRESH_SEC", "10800"))  # 3 hours
 REQUEST_TIMEOUT = int(os.environ.get("XTREAM_CACHE_TIMEOUT", "30"))
+# Some providers answer 403 to the default python-requests User-Agent.
+REQUEST_HEADERS = {"User-Agent": "SnappierServer"}
 
 # Cache state
 _cache = {}              # (domain, stream_id_str) -> epg_channel_id
 _channel_names = {}      # (domain, stream_id_str) -> channel display name
-_stream_host_provider = {}  # streaming-URL hostname -> provider name (e.g. "Veil")
+_stream_host_provider = {}  # streaming-URL hostname -> provider name (e.g. "Beta")
 _provider_tz = {}        # API or streaming hostname -> IANA tz from server_info (e.g. "Europe/London")
 _last_refresh = 0
 _providers = []          # list of {domain, scheme, username, password, name}
@@ -79,11 +81,11 @@ def _parse_providers():
 def _fetch_json(url):
     """Fetch JSON from URL using requests or httpx."""
     if _HAS_REQUESTS:
-        r = requests.get(url, timeout=REQUEST_TIMEOUT, verify=False)
+        r = requests.get(url, headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, verify=False)
         r.raise_for_status()
         return r.json()
     elif _HAS_HTTPX:
-        with httpx.Client(timeout=REQUEST_TIMEOUT, verify=False) as client:
+        with httpx.Client(headers=REQUEST_HEADERS, timeout=REQUEST_TIMEOUT, verify=False) as client:
             r = client.get(url)
             r.raise_for_status()
             return r.json()
@@ -133,7 +135,7 @@ def refresh(force=False):
         try:
             channels = _fetch_json(api_url)
             if not isinstance(channels, list):
-                failed.append(prov['name'])
+                failed.append(f"{prov['name']}(unexpected response)")
                 continue
             count = 0
             for ch in channels:
@@ -166,7 +168,10 @@ def refresh(force=False):
             total += count
             succeeded.append(f"{prov['name']}({count})")
         except Exception as e:
-            failed.append(f"{prov['name']}")
+            # Never log str(e): the URL in it carries the account credentials.
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            reason = f"HTTP {status}" if status else type(e).__name__
+            failed.append(f"{prov['name']}({reason})")
 
     if new_cache:
         _cache = new_cache
@@ -205,7 +210,7 @@ def lookup_name(provider_domain, stream_id):
 def lookup_provider_name(provider_domain):
     """Look up the EPG source name for a provider domain.
 
-    Returns name (e.g. "Nebula") or None. This matches the 'source' field
+    Returns name (e.g. "Alpha") or None. This matches the 'source' field
     in EPG entries, allowing us to prefer entries from the same provider.
     Accepts either the configured API host or any streaming host discovered
     from a channel's direct_source.
@@ -264,15 +269,22 @@ _name_index = {}          # normalized channel name -> [(domain, stream_id)]
 _name_index_built_at = None
 
 
-def lookup_by_name(channel_name):
+def lookup_by_name(channel_name, provider_name=None):
     """Find the streams whose provider channel name matches *channel_name*.
 
     Since Snappier CLI 2.0.7 ffmpeg reads from a local relay, so the provider
     URL (and its stream_id) never reaches the logs; the channel name the
     client recorded is what is left to identify the stream by.
 
+    *provider_name* is the playlist the recording was made from (the CLI
+    sidecar's playlistName). Providers give the same channel name different
+    EPG IDs, so when it names a configured provider that carries the channel,
+    only that provider's streams are returned. It is the client's own label
+    and can be blank or unknown; then every provider's streams are returned.
+
     Returns [(provider_domain, stream_id, epg_channel_id_or_None)], one entry
-    per configured provider stream (streaming-host aliases left out).
+    per configured provider stream (streaming-host aliases left out), in
+    configured provider order.
     """
     global _name_index, _name_index_built_at
     key = _norm_channel_name(channel_name)
@@ -286,7 +298,13 @@ def lookup_by_name(channel_name):
             if domain in primary:
                 index.setdefault(_norm_channel_name(name), []).append((domain, sid))
         _name_index, _name_index_built_at = index, _last_refresh
-    return [(d, s, _cache.get((d, s))) for d, s in _name_index.get(key, [])]
+    streams = _name_index.get(key, [])
+    providers = _parse_providers()
+    wanted = _norm_channel_name(provider_name)
+    domains = {p["domain"] for p in providers if wanted and _norm_channel_name(p["name"]) == wanted}
+    streams = [t for t in streams if t[0] in domains] or streams
+    order = {p["domain"]: i for i, p in enumerate(providers)}
+    return [(d, s, _cache.get((d, s))) for d, s in sorted(streams, key=lambda t: order.get(t[0], len(order)))]
 
 
 def parse_live_url(wrapper_log_line):

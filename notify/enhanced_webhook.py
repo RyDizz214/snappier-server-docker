@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 import json, os, time, urllib.parse, re, logging, subprocess, sys
 from datetime import datetime, timezone, timedelta
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import httpx
 import asyncio
 import aiofiles
@@ -67,15 +67,17 @@ import hashlib
 _notification_cache = OrderedDict()  # Track recent notifications with timestamp
 NOTIFICATION_DEDUP_WINDOW = 60  # seconds
 
+def _notification_key(action, job_id_full, file_path):
+    return hashlib.md5(f"{action}:{job_id_full}:{file_path}".encode()).hexdigest()
+
+
 def _check_and_record_notification(action, job_id_full, file_path):
     """
     Check if notification was recently sent, and record it if not.
     Returns: (is_duplicate, time_since_last)
     """
     # Create dedup key from action + full job ID + file path
-    dedup_key = hashlib.md5(
-        f"{action}:{job_id_full}:{file_path}".encode()
-    ).hexdigest()
+    dedup_key = _notification_key(action, job_id_full, file_path)
 
     current_time = time.time()
 
@@ -107,9 +109,6 @@ EPG_CACHE = os.environ.get('EPG_CACHE','/root/SnappierServer/epg/epg_cache.json'
 SCHEDULES = os.environ.get('SCHEDULES','/root/SnappierServer/schedules.json')
 TITLE_PREFIX = os.environ.get('NOTIFY_TITLE_PREFIX','🎬 Snappier')
 
-PROBE_TIMEOUT = int(os.environ.get('HTTPS_PROBE_TIMEOUT','3'))
-PROBE_METHOD  = os.environ.get('HTTPS_PROBE_METHOD','HEAD').upper()
-SAFE_HTTP_HOSTS = set((os.environ.get('ALLOW_HTTP_HOSTS','localhost,127.0.0.1,snappier-server').split(',')))
 
 # Xtream channel cache for stream_id → epg_channel_id resolution
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
@@ -267,7 +266,20 @@ async def _load_epg_cache():
         mtime = None
 
     if _epg_cache_data is None or mtime != _epg_cache_mtime:
-        _epg_cache_data = await load_json(path) or {}
+        data = await load_json(path)
+        # The CLI rewrites this file in place, so for a few seconds after each
+        # refresh it holds half a guide. Keep the one we have and look again on
+        # the next call; with none yet, give the writer a moment.
+        for _ in range(2):
+            if data or _epg_cache_data or mtime is None:
+                break
+            await asyncio.sleep(3)
+            mtime = os.path.getmtime(path) if os.path.exists(path) else None
+            data = await load_json(path)
+        if not data and _epg_cache_data:
+            logger.warning("EPG cache unreadable, keeping the previous one", path)
+            return _epg_cache_data
+        _epg_cache_data = data or {}
         _epg_cache_mtime = mtime
         _epg_index = None
         _epg_channel_display = {}
@@ -355,54 +367,6 @@ def _host_from_url(url: str):
         return urllib.parse.urlparse(url).hostname
     except Exception:
         return None
-
-async def _probe_https_once(url_http: str) -> bool:
-    global _cache_stats
-    if not url_http.startswith('http://'):
-        return False
-    https_url = 'https://' + url_http[len('http://'):]
-    host = _host_from_url(https_url)
-    if not host or host in SAFE_HTTP_HOSTS:
-        return False
-    if host in _https_support:
-        return _https_support[host]
-
-    _cache_stats['https_probes'] += 1
-    try:
-        async with httpx.AsyncClient(timeout=PROBE_TIMEOUT, verify=False) as client:
-            if PROBE_METHOD == 'GET':
-                r = await client.get(https_url, follow_redirects=True)
-            else:
-                r = await client.head(https_url, follow_redirects=True)
-            ok = 200 <= r.status_code < 400
-    except Exception:
-        ok = False
-    _https_support[host] = ok  # BoundedDict will handle eviction
-    return ok
-
-async def _preflight_scan():
-    try:
-        for path in (SCHEDULES, EPG_CACHE):
-            data = await load_json(path)
-            if not data: continue
-            async def walk(o, seen=0, limit=2000):
-                if seen >= limit: return seen
-                if isinstance(o, dict):
-                    for _, v in o.items():
-                        seen = await walk(v, seen, limit)
-                        if seen >= limit: break
-                elif isinstance(o, list):
-                    for v in o:
-                        seen = await walk(v, seen, limit)
-                        if seen >= limit: break
-                elif isinstance(o, str):
-                    if o.startswith('http://'):
-                        await _probe_https_once(o)
-                        seen += 1
-                return seen
-            await walk(data, 0, 2000)
-    except Exception:
-        pass
 
 def _api_headers():
     h = {'Accept': 'application/json'}
@@ -506,8 +470,8 @@ def _parse_airtime_digits(airtime_str):
     Returns 12-digit string like '202603252000' (YYYYMMDDHHmm) or None.
 
     IMPORTANT: The timeshift URL encodes air time in the PROVIDER's server
-    timezone (Xtream server_info.timezone, e.g. Europe/London for Veil and
-    Endurance, UTC for Nebula). Prefer _airtime_epoch() when that timezone is
+    timezone (Xtream server_info.timezone, e.g. Europe/London for Beta and
+    Gamma, UTC for Alpha). Prefer _airtime_epoch() when that timezone is
     known; raw digits are only a fallback and collide whenever the provider's
     timezone differs from the EPG entry's offset.
     """
@@ -552,7 +516,7 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
     given, picks the programme currently airing at that timestamp.
     *provider_tz* (the provider's server_info.timezone) turns the airtime into
     an exact instant; without it we fall back to comparing raw digits.
-    *provider_source* (e.g. "Veil") prefers same-source entries when a channel
+    *provider_source* (e.g. "Beta") prefers same-source entries when a channel
     has multiple EPG sources.
     """
     if not epg_channel_id:
@@ -620,7 +584,7 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
         # Phase 1 (digit matching from timeshift URL airtime) — primary strategy.
         # When provider_source is known, prefer entries from that source to
         # avoid digit collisions between different-timezone EPG sources
-        # (e.g. Nebula -0400 vs Veil +0000 both having digits '202603252000').
+        # (e.g. Alpha -0400 vs Beta +0000 both having digits '202603252000').
         if best is None and air_digits is not None and air_epoch is None:
             source_match = None   # best match from same source as provider
             source_match_pri = 999
@@ -861,21 +825,23 @@ def _title_key(value):
     return re.sub(r'[^a-z0-9]', '', _str(value).lower())
 
 
-async def _resolve_channel_by_name(names, title, w_start, w_end):
+async def _resolve_channel_by_name(names, title, w_start, w_end, playlist=None):
     """Identify the provider stream from the recording's channel name.
 
     Returns (provider_domain, stream_id, epg_channel_id) or None. A name that
     several EPG channels share (e.g. a US and a CA feed) is only accepted when
-    exactly one of them airs *title* inside the recording window. When several
-    providers carry that one EPG channel, provider_domain and stream_id are
-    None: the channel is known, which provider recorded it is not.
+    exactly one of them airs *title* inside the recording window, or when the
+    ones that do are each a different provider's ID for it. *playlist* (the CLI
+    sidecar's playlistName) narrows the search to the provider recorded from.
+    When several providers carry the channel, provider_domain and stream_id
+    are None: the channel is known, which provider recorded it is not.
     """
     if not _xtream_cache or not hasattr(_xtream_cache, 'lookup_by_name'):
         return None
     for name in names:
         if not name:
             continue
-        hits = [h for h in await asyncio.to_thread(_xtream_cache.lookup_by_name, name) if h[2]]
+        hits = [h for h in await asyncio.to_thread(_xtream_cache.lookup_by_name, name, playlist) if h[2]]
         by_epg = {}
         for h in hits:
             by_epg.setdefault(h[2].lower(), []).append(h)
@@ -902,6 +868,11 @@ async def _resolve_channel_by_name(names, title, w_start, w_end):
         ]
         if len(survivors) == 1:
             return pick(survivors[0])
+        domains = [{d for d, _, _ in epg_hits} for epg_hits in survivors]
+        if survivors and sum(map(len, domains)) == len(set().union(*domains)):
+            # No provider has two of them, so this is one channel under each
+            # provider's own ID. Take the first configured provider's.
+            return None, None, survivors[0][0][2]
         logger.debug("Channel name ambiguous", f"name={name}, epg_ids={sorted(by_epg)}, airing_title={len(survivors)}")
     return None
 
@@ -1132,74 +1103,84 @@ async def cache_find_program(channel=None, title=None, start_ts=None, prefer_pas
         meta.setdefault('channelClean', clean_channel_name(chan_key))
     return meta
 
-async def pushover_send(title, message, url=None, url_title=None, priority=0, attachment_path=None):
+# Messages Pushover could not take yet, oldest first. Our only way out is the
+# VPN tunnel, so the failure most worth reporting is the one whose alert is
+# likely to fail too. One task sends them in order; while any are waiting, new
+# ones join the line, so a resumed cannot overtake its interrupted.
+# In memory: lost if the container is recreated meanwhile.
+_undelivered = deque()
+_redelivery_task = None
+REDELIVERY_DELAYS = [5, 15, 30, 60, 120]   # seconds; the last one repeats
+REDELIVERY_MAX_AGE = 2 * 3600
+REDELIVERY_MAX = 50
+
+
+def _worth_retrying(res):
+    """True for outages (network, 429, 5xx); False for sent or rejected."""
+    if not isinstance(res, dict):
+        return True
+    status = res.get('status')
+    if status == 1 or res.get('error') == 'Pushover not configured':
+        return False
+    return status is None or status == 429 or (isinstance(status, int) and status >= 500)
+
+
+async def _redeliver():
+    failures = 0
+    while _undelivered:
+        await asyncio.sleep(REDELIVERY_DELAYS[min(failures, len(REDELIVERY_DELAYS) - 1)])
+        while _undelivered:
+            title, message, priority, since = _undelivered[0]
+            when = datetime.fromtimestamp(since).astimezone().strftime("%Y-%m-%d %I:%M:%S %p %Z")
+            res = await pushover_send(title=title, message=f"{message}\n\n🕓 Delayed: this happened at {when}", priority=priority)
+            if _worth_retrying(res) and time.time() - since < REDELIVERY_MAX_AGE:
+                failures += 1
+                break
+            _undelivered.popleft()
+            if isinstance(res, dict) and res.get('status') == 1:
+                failures = 0
+                logger.info("Delayed notification delivered", title)
+            else:
+                logger.error("Delayed notification given up", f"{title}: {res}")
+
+
+def _queue_redelivery(title, message, priority):
+    global _redelivery_task
+    if len(_undelivered) >= REDELIVERY_MAX:
+        logger.error("Redelivery queue full, notification dropped", title)
+        return False
+    _undelivered.append((title, message, priority, time.time()))
+    if _redelivery_task is None or _redelivery_task.done():
+        _redelivery_task = asyncio.create_task(_redeliver())
+    logger.warning("Pushover unreachable, will keep trying", title)
+    return True
+
+
+async def deliver(title, message, priority=0):
+    """Send now, or queue. One attempt only: log_monitor waits for our answer,
+    and with the VPN down each attempt hangs until its timeout."""
+    if _undelivered:
+        return {'ok': False, 'error': 'earlier messages are waiting'}, _queue_redelivery(title, message, priority)
+    res = await pushover_send(title=title, message=message, priority=priority)
+    return res, _worth_retrying(res) and _queue_redelivery(title, message, priority)
+
+
+async def pushover_send(title, message, priority=0):
+    """One attempt. Returns Pushover's answer, or {'ok': False, ...}."""
     if not (PO_USER and PO_TOKEN):
         logger.error("Pushover not configured", f"PO_USER={'*' * 8 if PO_USER else 'missing'} PO_TOKEN={'*' * 8 if PO_TOKEN else 'missing'}")
-        return {'ok': False, 'error':'Pushover not configured'}
-
-    data = {'token': PO_TOKEN,'user': PO_USER,'title': title,'message': message,'priority': priority}
-    if url: data['url'] = url
-    if url_title: data['url_title'] = url_title
-
-    # Retry logic with exponential backoff
-    max_retries = int(os.environ.get('NOTIFY_RETRY_ATTEMPTS', '3'))
-    retry_delay = float(os.environ.get('NOTIFY_RETRY_DELAY', '2'))
-
-    for attempt in range(max_retries):
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                # Handle attachment - read into memory to avoid file handle leak
-                if attachment_path and os.path.isfile(attachment_path):
-                    try:
-                        # Read file into memory asynchronously
-                        async with aiofiles.open(attachment_path, 'rb') as fh:
-                            file_data = await fh.read()
-                        # File handle is now closed, safe to pass data to httpx
-                        files = {'attachment': (os.path.basename(attachment_path), file_data, 'image/gif')}
-                        r = await client.post('https://api.pushover.net/1/messages.json', data=data, files=files)
-                    except (OSError, IOError) as e:
-                        # Log the error and fall back to message without attachment
-                        logger.warning(f"Failed to read attachment {attachment_path}", str(e))
-                        r = await client.post('https://api.pushover.net/1/messages.json', data=data)
-                else:
-                    # No attachment
-                    r = await client.post('https://api.pushover.net/1/messages.json', data=data)
-
-                # Check if request was successful
-                if r.status_code == 200:
-                    try:
-                        result = r.json()
-                        if result.get('status') == 1 or result.get('ok'):
-                            logger.debug(f"Pushover sent successfully (attempt {attempt + 1})")
-                            return result
-                    except Exception:
-                        pass
-
-                # If we got here, request failed
-                if attempt < max_retries - 1:
-                    wait_time = retry_delay * (2 ** attempt)  # Exponential backoff: 2s, 4s, 8s
-                    logger.warning(f"Pushover request failed", f"status={r.status_code}, retry in {wait_time}s (attempt {attempt + 1}/{max_retries})")
-                    await asyncio.sleep(wait_time)
-                else:
-                    logger.error(f"Pushover request failed after {max_retries} attempts", f"status={r.status_code}")
-                    return r.json() if r.status_code == 200 else {'ok': r.is_success, 'status': r.status_code}
-
-        except httpx.TimeoutException:
-            if attempt < max_retries - 1:
-                wait_time = retry_delay * (2 ** attempt)
-                logger.warning(f"Pushover request timeout", f"retry in {wait_time}s (attempt {attempt + 1}/{max_retries})")
-                await asyncio.sleep(wait_time)
-            else:
-                logger.error(f"Pushover request timeout after {max_retries} attempts")
-                return {'ok': False, 'error': 'timeout'}
-        except httpx.RequestError as e:
-            if attempt < max_retries - 1:
-                wait_time = retry_delay * (2 ** attempt)
-                logger.warning(f"Pushover request error", f"{type(e).__name__}, retry in {wait_time}s (attempt {attempt + 1}/{max_retries})")
-                await asyncio.sleep(wait_time)
-            else:
-                logger.error(f"Pushover request error after {max_retries} attempts", str(e))
-                return {'ok': False, 'error': str(e)}
+        return {'ok': False, 'error': 'Pushover not configured'}
+    data = {'token': PO_TOKEN, 'user': PO_USER, 'title': title, 'message': message, 'priority': priority}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await asyncio.wait_for(client.post('https://api.pushover.net/1/messages.json', data=data), 15)
+        if r.status_code == 200 and r.json().get('status') == 1:
+            return r.json()
+        logger.warning("Pushover request failed", f"status={r.status_code}")
+        return {'ok': False, 'status': r.status_code}
+    except (httpx.RequestError, asyncio.TimeoutError, ValueError) as e:
+        logger.warning("Pushover request failed", type(e).__name__)
+        return {'ok': False, 'error': type(e).__name__}
 
 _ACTION_MAP = {
     # canonical actions
@@ -1223,6 +1204,8 @@ _ACTION_MAP = {
     "recording_live_started": {"title": "🔴 Recording Started",        "priority": 0},
     "recording_completed":  {"title": "✅ Recording Complete",         "priority": 0},
     "recording_failed":     {"title": "❗ Recording Failed",           "priority": 1},
+    "recording_interrupted": {"title": "⚠️ Recording Interrupted",     "priority": 1},
+    "recording_resumed":    {"title": "▶️ Recording Resumed",          "priority": 0},
     "recording_cancelled":  {"title": "❌ Recording Cancelled",         "priority": 0},
 
     "comskip_completed":    {"title": "✂️ Commercial Detection Complete", "priority": 0},
@@ -1281,6 +1264,16 @@ def _probe_duration_min(path):
 
 @app.post('/notify')
 async def notify(request: Request):
+    request.state.dedup_key = None
+    try:
+        return await _handle_notify(request)
+    except Exception:
+        # The caller gets a 500 and tries again; that retry is no duplicate.
+        _notification_cache.pop(request.state.dedup_key, None)
+        raise
+
+
+async def _handle_notify(request: Request):
     payload = None
     try:
         # Read body once - it can't be re-read in FastAPI
@@ -1337,6 +1330,7 @@ async def notify(request: Request):
             "elapsed_since_last": f"{elapsed:.1f}s",
             "action": action
         })
+    request.state.dedup_key = _notification_key(action, job_id_full, file_path)
 
     meta = None
     used_api = False
@@ -1364,11 +1358,11 @@ async def notify(request: Request):
     if _xtream_cache and provider_domain and stream_id:
         # Run in thread to avoid blocking the event loop during cache refresh (~7s)
         epg_channel_id = await asyncio.to_thread(_xtream_cache.lookup, provider_domain, stream_id)
-        # Get the provider-specific channel name (e.g. "Bravo East" from Nebula)
+        # Get the provider-specific channel name (e.g. "Bravo East" from Alpha)
         raw_name = await asyncio.to_thread(_xtream_cache.lookup_name, provider_domain, stream_id)
         if raw_name:
             provider_channel_name = re.sub(r'^[A-Z]{2,3}\s*:\s*', '', raw_name).strip() or raw_name
-        # Get the EPG source name (e.g. "Nebula") to prefer same-source EPG entries
+        # Get the EPG source name (e.g. "Alpha") to prefer same-source EPG entries
         provider_source_name = await asyncio.to_thread(_xtream_cache.lookup_provider_name, provider_domain)
         provider_tz = await asyncio.to_thread(_xtream_cache.lookup_timezone, provider_domain)
         if epg_channel_id:
@@ -1384,7 +1378,8 @@ async def notify(request: Request):
     if not epg_channel_id and _xtream_cache and rec_start is not None:
         upstream = await asyncio.to_thread(_read_upstream_sidecar, rec_file) or {}
         hit = await _resolve_channel_by_name(
-            [_str(upstream.get('channel_name')), rec_chan], title, rec_start, rec_end)
+            [_str(upstream.get('channel_name')), rec_chan], title, rec_start, rec_end,
+            _str(upstream.get('playlistName')))
         if hit:
             provider_domain, stream_id, epg_channel_id = hit
             if provider_domain:
@@ -1403,8 +1398,12 @@ async def notify(request: Request):
     # job's stream meta. Match them the same channel-scoped way or not at all —
     # a title-only lookup lands on whichever channel happens to air that title.
     is_comskip = action.startswith('comskip_')
+    # These say what is happening to a recording already announced.
+    no_lookup = action in ('recording_interrupted', 'recording_resumed')
 
-    if is_comskip:
+    if no_lookup:
+        pass
+    elif is_comskip:
         if epg_channel_id and title and (airtime or start):
             meta = await cache_find_catchup(title, airtime=airtime, download_ts=start, epg_channel_id=epg_channel_id, provider_source=provider_source_name, provider_tz=provider_tz)
     elif is_catchup and title:
@@ -1422,15 +1421,22 @@ async def notify(request: Request):
             if alt_meta:
                 meta = alt_meta
             used_api = used_api or bool(alt_meta)
-    if not meta and not is_comskip:
+    if not meta and not is_comskip and not no_lookup:
         meta = await cache_find_program(channel_hint or channel_clean, title, start)
 
     # Whatever matched must air inside the recording's own window: a title-only
     # or API match can otherwise land on another channel's or day's airing.
-    if meta and rec_start is not None:
+    # Scheduled/started events carry no file yet, but do carry the times asked
+    # for. (Not catch-ups: theirs can be the download time.)
+    win_start, win_end = rec_start, rec_end
+    if win_start is None and action.startswith('recording_'):
+        win_start, win_end = _normalize_start(start), _normalize_start(end)
+        if win_start is not None and win_end is None:
+            win_end = win_start + 15 * 60
+    if meta and win_start is not None:
         m_start = _normalize_start(meta.get('start'))
         m_stop = _normalize_start(meta.get('stop'))
-        if not _overlaps_window(m_start, m_stop, rec_start, rec_end):
+        if not _overlaps_window(m_start, m_stop, win_start, win_end):
             logger.warning("EPG match outside recording window, dropped",
                            f"action={action}, matched={meta.get('channel')}@{meta.get('start')}, file={rec_file}")
             meta = None
@@ -1490,7 +1496,7 @@ async def notify(request: Request):
         (payload or {}).get("ch"),
         (payload or {}).get("channel_name"),
         (payload or {}).get("channelClean"),
-        # Provider-specific name from Xtream API (e.g. "Bravo East" from Nebula)
+        # Provider-specific name from Xtream API (e.g. "Bravo East" from Alpha)
         # takes priority over generic EPG display names (e.g. "Bravo HD")
         provider_channel_name,
         (meta or {}).get("channelName"),
@@ -1645,7 +1651,8 @@ async def notify(request: Request):
         body = "\n".join(lines).strip() or "Server health check failed"
     else:
         lines = []
-        lines.append(f"📺 {program_name}")
+        part = _as_int((payload or {}).get("part"))
+        lines.append(f"📺 {program_name}" + (f" (part {part})" if part else ""))
 
         # Add episode info for series (VOD) or extract from EPG description for scheduled/live recordings
         episode = (payload or {}).get("episode")
@@ -1752,6 +1759,11 @@ async def notify(request: Request):
             if exit_code is not None: tail.append(f"🔢 exit={exit_code}")
             if exit_reason:   tail.append(f"🧰 {exit_reason}")
 
+        if no_lookup:
+            lines.append("")
+            for extra in ((payload or {}).get("detail"), f"⚠️ {error_msg}" if error_msg else None):
+                if extra: lines.append(extra)
+
         if action.endswith("_exit") and (exit_code is not None or exit_reason):
             if exit_code is not None: tail.append(f"🔢 exit={exit_code}")
             if exit_reason:   tail.append(f"🧰 {exit_reason}")
@@ -1764,18 +1776,15 @@ async def notify(request: Request):
     default_title = f"Snappier Event: {action}"
     action_meta = _ACTION_MAP.get(action, {"title": default_title, "priority": 0})
     push_title = action_meta["title"]
+    if action == "recording_completed" and (payload or {}).get("cancelled"):
+        push_title = "⏹️ Recording Cancelled, Partial File Saved"
+    elif action == "recording_completed" and (payload or {}).get("ended_early"):
+        push_title = "⚠️ Recording Ended Early"
     priority   = action_meta["priority"]
 
-    attachment_path = None
-
-    res = await pushover_send(
-        title=f"{push_title}",
-        message=body,
-        url=None,
-        url_title=None,
-        priority=priority,
-        attachment_path=attachment_path
-    )
+    # Answer 200 either way: the queue owns the retry, and a second one from
+    # log_monitor would only hold up the events behind it.
+    res, queued = await deliver(push_title, body, priority)
 
     # Defensive fallback: ensure action is always valid in response
     # This should never happen due to validation above, but guards against edge cases
@@ -1784,6 +1793,7 @@ async def notify(request: Request):
     return JSONResponse({
         "ok": True,
         "pushover": res,
+        "queued": queued,
         "enriched": bool(meta),
         "used_api": used_api,
         "action": response_action
@@ -1827,10 +1837,6 @@ async def startup_event():
     """Run initialization tasks on application startup"""
     # Validate configuration on startup
     validate_pushover_config()
-
-    # Run preflight scan asynchronously
-    await _preflight_scan()
-    logger.debug("Preflight HTTPS scan completed")
 
     # Log API configuration
     if SNAPPY_API_ENABLED:
