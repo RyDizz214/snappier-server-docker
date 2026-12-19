@@ -140,6 +140,13 @@ class Delivery(Quiet):
                         self.assertIn(note, self.sent[0][1])
                     else:
                         self.assertNotIn("missing", self.sent[0][1])
+            for hours in (0.5, 1, 2, 4):   # the usual half minute shows at any length
+                ran = time.time() - hours * 3600
+                stamp = [time.strftime("%Y%m%dT%H%M%S-0500", time.gmtime(t - 5 * 3600)) for t in (ran, time.time())]
+                path = f"{d}/X--Show--{stamp[0]}--{stamp[1]}--{JOB}.mkv"
+                with self.subTest(hours=hours):
+                    self.assertTrue(webhook._missing_seconds({"recorded_from": str(int(ran))}, path, hours * 3600 - 33))
+                    self.assertFalse(webhook._missing_seconds({"recorded_from": str(int(ran))}, path, hours * 3600 - 12))
             for seconds, missing in ((240, True), (600, False), (901, False)):
                 self.sent.clear()
                 self.patch(webhook, "_probe_seconds", lambda path, s=seconds: s)
