@@ -4,7 +4,9 @@ set -euo pipefail
 LOG_DIR="${LOG_DIR:-/logs}"
 LOG_FILE="${LOG:-$LOG_DIR/snappier.log}"
 NOTIFY_URL="${NOTIFY_URL:-http://127.0.0.1:9080/notify}"   # POST target
-STATE_FILE="${STATE_FILE:-/tmp/.logmon_seek}"
+# Beside the CLI's log, which is kept when the container is replaced
+STATE_FILE="${STATE_FILE:-${LOG_FILE%/*}/.log_monitor.pos}"
+JOBS_FILE="${JOBS_FILE:-${STATE_FILE%.pos}.jobs}"
 SELF_LOG="${SELF_LOG:-$LOG_DIR/log_monitor.log}"
 SERIES_DIR="${SERIES_DIR:-/root/SnappierServer/TVSeries}"
 
@@ -41,35 +43,37 @@ done
 [[ -f "$LOG_FILE" ]] || { log "Log file not found: $LOG_FILE (creating empty)"; : >"$LOG_FILE"; }
 
 # ──────────────────────────────────────────────────────────────────────
-# Resume read position if possible
+# Position in the log: "<inode> <start> <end> <doing|retry|done>" of the last
+# line read. A line that was being handled when we stopped is handled again,
+# but only once: one that stops the monitor twice is skipped.
 # ──────────────────────────────────────────────────────────────────────
-START_OPT=""
-if [[ -f "$STATE_FILE" ]]; then
-  LAST_SZ="$(cat "$STATE_FILE" || echo 0)"
-  CUR_SZ="$(wc -c <"$LOG_FILE" || echo 0)"
-  if [[ "$CUR_SZ" -gt "$LAST_SZ" ]]; then
-    START_OPT="--bytes=+$((LAST_SZ+1))"
-  fi
+RESUME=""
+RETRY_AT=""
+if read -r p_inode p_start p_end p_state 2>/dev/null <"$STATE_FILE" && [[ "$p_inode$p_start$p_end" =~ ^[0-9]+$ ]]; then
+  case "$p_state" in
+    doing) RESUME="$p_inode:$p_start"; RETRY_AT="$p_inode:$p_start:$p_end" ;;
+    retry) RESUME="$p_inode:$p_end"; log "WARN: skipping a line that stopped the monitor twice" ;;
+    done)  RESUME="$p_inode:$p_end" ;;
+  esac
 fi
 
-# ──────────────────────────────────────────────────────────────────────
-# Batched state updates to reduce disk I/O
-# ──────────────────────────────────────────────────────────────────────
-BATCH_COUNTER=0
-BATCH_INTERVAL=100  # Update state file every 100 lines
-LAST_BATCH_TIME=$(date +%s)
+POS=""
+mark(){  # one fixed-size write in place, so a kill cannot leave it empty
+  printf '%-70s\n' "${POS//:/ } $1" 1<>"$STATE_FILE" || true
+}
 
-update_size(){
-  BATCH_COUNTER=$((BATCH_COUNTER + 1))
-  NOW=$(date +%s)
-  ELAPSED=$((NOW - LAST_BATCH_TIME))
+# What is known about the jobs, for the lines that follow a restart
+SAVED_JOBS=""
+save_jobs(){
+  local now
+  now="$(declare -p "${!JOB_@}" "${!PENDING_@}" REMUX_EXIT_CODE FILE_DONE 2>/dev/null)" || true
+  [[ "$now" == "$SAVED_JOBS" ]] && return 0
+  (umask 077; printf '%s\n' "$now" >"$JOBS_FILE.tmp") && mv -f "$JOBS_FILE.tmp" "$JOBS_FILE" && SAVED_JOBS="$now" || true
+}
 
-  # Update if counter reaches interval OR 10 seconds have passed
-  if [[ $BATCH_COUNTER -ge $BATCH_INTERVAL ]] || [[ $ELAPSED -ge 10 ]]; then
-    wc -c <"$LOG_FILE" >"$STATE_FILE" 2>/dev/null || true
-    BATCH_COUNTER=0
-    LAST_BATCH_TIME=$NOW
-  fi
+line_done(){
+  save_jobs
+  mark done
 }
 
 # ──────────────────────────────────────────────────────────────────────
@@ -833,9 +837,20 @@ get_job_status(){
 # ──────────────────────────────────────────────────────────────────────
 # Main loop
 # ──────────────────────────────────────────────────────────────────────
+# Only a file of our own and of a sane size; it is executed.
+if [[ -f "$JOBS_FILE" && -O "$JOBS_FILE" && $(wc -c <"$JOBS_FILE") -lt 1000000 ]]; then
+  # shellcheck disable=SC1090
+  source "$JOBS_FILE" || log "WARN: could not read $JOBS_FILE"
+fi
+log "reading $LOG_FILE from ${RESUME:-the end}"
+
 while IFS= read -r line; do
+  POS="${line%%$'\t'*}"
+  line="${line#*$'\t'}"
+  if [[ "$POS" == "$RETRY_AT" ]]; then mark retry; else mark doing; fi
+
   if [[ -z "$line" ]]; then
-    update_size
+    line_done
     continue
   fi
 
@@ -847,7 +862,7 @@ while IFS= read -r line; do
     remember_job "$job" "catchup" "" ""
     # Don't set status here - let FFmpeg download started handler send the notification
     log "catchup job seen (start marker): $job"
-    update_size; continue
+    line_done; continue
   fi
 
   # 2) SaveCatchup finished
@@ -859,7 +874,7 @@ while IFS= read -r line; do
     # If download failed (non-zero exit), send catchup_failed immediately — no remux will occur
     if [[ "${ENABLE_REMUX:-0}" == "1" || "${ENABLE_REMUX:-0}" == "true" ]] && [[ "$code" == "0" ]]; then
       log "Catch-up download finished (job: $job), waiting for remux completion to send notification"
-      update_size; continue
+      line_done; continue
     fi
 
     # If remux is disabled, send completion notification now
@@ -898,7 +913,7 @@ while IFS= read -r line; do
     else
       post_action "$action" exit_code "$code" program "$program" channel "$channel"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # 3) FFmpeg download started -> has full path (good place to send catchup_started/recording_started)
@@ -1047,7 +1062,7 @@ while IFS= read -r line; do
       current_status="$(get_job_status "$job_id_full")"
       if [[ "$current_status" == "$action" ]]; then
         log "Skipping duplicate action '$action' for job $job_id_full"
-        update_size; continue
+        line_done; continue
       fi
       start_raw="${JOB_START_RAW[$job_id_full]:-}"
     fi
@@ -1189,7 +1204,7 @@ while IFS= read -r line; do
     if [[ -n "$job_id_full" ]]; then
       set_job_status "$job_id_full" "$action"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # 4) Remux exit -> track status but don't send notification (remux delete will handle success case)
@@ -1206,7 +1221,7 @@ while IFS= read -r line; do
     fi
     if [[ "$kind" == "movie" ]]; then
       log "Skipping remux exit notification for movie (will use SaveMovie event): $ts"
-      update_size; continue
+      line_done; continue
     fi
 
     # Store exit code for potential failure notification, but don't send success notification yet
@@ -1252,7 +1267,7 @@ while IFS= read -r line; do
       if [[ -n "$uuid" ]]; then
         remember_job "$uuid" "$kind" "$program" "$channel"
       fi
-      update_size; continue
+      line_done; continue
     fi
 
     # Failure case - send notification immediately
@@ -1308,7 +1323,7 @@ while IFS= read -r line; do
       args+=(file "$final_file")
       post_action "$action" "${args[@]}"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # 5) Remux delete -> send completion notification with .mkv file (but not for movies - they use SaveMovie event)
@@ -1342,7 +1357,7 @@ while IFS= read -r line; do
     fi
     if [[ "$kind" == "movie" ]]; then
       log "Skipping remux delete notification for movie (will use SaveMovie event): $ts"
-      update_size; continue
+      line_done; continue
     fi
 
     program="${M[program]:-}"
@@ -1411,7 +1426,7 @@ while IFS= read -r line; do
       # file; the rest per job, as their own Save* handlers may have sent it)
       if [[ "${FILE_DONE["$ts_base"]:-}" == "$action" || ( "$kind" != "recording" && "$(get_job_status "$uuid")" == "$action" ) ]]; then
         log "Skipping duplicate action '$action' for $ts_base (already sent)"
-        update_size; continue
+        line_done; continue
       fi
       FILE_DONE["$ts_base"]="$action"
 
@@ -1496,7 +1511,7 @@ recover_orphan_sidecars()
       fi
     fi
 
-    update_size; continue
+    line_done; continue
   fi
 
   # 5a) Live recordings that are not getting any video. The CLI (2.0.7+) keeps
@@ -1504,7 +1519,7 @@ recover_orphan_sidecars()
   # owner never hears about the gap, or that nothing was recorded at all.
   if [[ "$line" =~ Cancelling\ scheduled\ live\ TV\ recording\ ([A-Fa-f0-9-]{36}) ]]; then
     JOB_USER_CANCEL["${BASH_REMATCH[1]}"]=1
-    update_size; continue
+    line_done; continue
   fi
 
   if [[ "$line" =~ \[recordings\]\ job\ ([A-Fa-f0-9-]{36})\ \"(.*)\":?\ (.+)$ ]]; then
@@ -1550,7 +1565,7 @@ recover_orphan_sidecars()
       [[ -n "$reason" ]] && gap_args+=(error "$reason")
       post_action "$action" "${gap_args[@]}"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # Gave up with no file at all. "[finalize] ... nothing usable" only comes at
@@ -1583,7 +1598,7 @@ recover_orphan_sidecars()
       set_job_status "$job" "recording_failed"
       unset 'JOB_GAP[$job]'
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # 5b) Comskip finished -> notify on commercial-detection completion/failure
@@ -1632,7 +1647,7 @@ recover_orphan_sidecars()
 
     post_action "$action" "${payload_args[@]}"
     log "comskip finished: file=$file code=$code edl=$edl action=$action"
-    update_size; continue
+    line_done; continue
   fi
 
   # 6) Immediate schedule start (explicit program/channel in log)
@@ -1673,7 +1688,7 @@ recover_orphan_sidecars()
       PENDING_LIVE_TS="$(date +%s)"
       log "deferring live start notification until job-id is known (program='$prog', channel='$chan')"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   if [[ "$line" =~ \[/ScheduleRecording\]\ scheduling\ stop_([A-Fa-f0-9-]+)\ at\ ([^[:space:]]+) ]]; then
@@ -1710,7 +1725,7 @@ recover_orphan_sidecars()
 
     PENDING_LIVE_PROGRAM=""
     PENDING_LIVE_CHANNEL=""
-    update_size; continue
+    line_done; continue
   fi
 
   if [[ "$line" =~ \[/ScheduleRecording\]\ scheduled\ branch:\ scheduling\ start_([A-Fa-f0-9-]+)\ at\ ([^[:space:]]+) ]]; then
@@ -1772,7 +1787,7 @@ recover_orphan_sidecars()
     fi
     post_action "recording_scheduled" "${sched_args[@]}"
     set_job_status "$job" "recording_scheduled"
-    update_size; continue
+    line_done; continue
   fi
 
   if [[ "$line" =~ \[saveLiveWithFFmpeg\]\ suppressed\ exit\ for\ cancelled\ job\ ([A-Za-z0-9-]+),\ code=([0-9-]+) ]]; then
@@ -1780,16 +1795,16 @@ recover_orphan_sidecars()
     code="${BASH_REMATCH[2]}"
     if [[ "$code" == "0" ]]; then
       log "skipping cancellation notice for job $job (exit code=0)"
-      update_size; continue
+      line_done; continue
     fi
     status="$(get_job_status "$job")"
     if [[ "$status" == "recording_completed" || "$status" == "recording_failed" ]]; then
       log "suppressing cancellation notice for completed job $job (code=$code)"
-      update_size; continue
+      line_done; continue
     fi
     if [[ "$status" == "recording_cancelled" ]]; then
       log "deduplicating cancellation notice for job $job"
-      update_size; continue
+      line_done; continue
     fi
     program="${JOB_PROGRAM[$job]:-Unknown}"
     channel="${JOB_CHANNEL[$job]:-Unknown}"
@@ -1805,7 +1820,7 @@ recover_orphan_sidecars()
     set_job_status "$job" "recording_cancelled"
     log "recording_cancelled: cleaning up schedule entry for job $job"
     delete_schedule_entry "$job"
-    update_size; continue
+    line_done; continue
   fi
 
   # Match movie exit events — old format: [SaveMovie] process closed for job ...: code=N, signal=S, filename=F, programme_name=P
@@ -1827,7 +1842,7 @@ recover_orphan_sidecars()
         delete_schedule_entry "$job"
         log "SaveMovie: Cleanup completed on duplicate for job $job"
       fi
-      update_size; continue
+      line_done; continue
     fi
 
     declare -A SCHED=()
@@ -1896,7 +1911,7 @@ recover_orphan_sidecars()
     else
       log "SaveMovie: Skipping cleanup for job $job (exit_code=$code)"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # ============ SaveTVSeries starting handler ============
@@ -1913,7 +1928,7 @@ recover_orphan_sidecars()
 
     post_action "series_started" "${args[@]}"
     set_job_status "$job" "series_started"
-    update_size; continue
+    line_done; continue
   fi
 
   # ============ SaveTVSeries finished handler ============
@@ -1969,7 +1984,7 @@ recover_orphan_sidecars()
     if [[ "$code" == "0" ]]; then
       delete_schedule_entry "$job"
     fi
-    update_size; continue
+    line_done; continue
   fi
 
   # Match "scheduled job callback: starting" messages (when scheduled recording actually begins in v1.3.1+)
@@ -2016,7 +2031,7 @@ recover_orphan_sidecars()
 
     post_action "recording_started" "${args[@]}"
     set_job_status "$job" "recording_started"
-    update_size; continue
+    line_done; continue
   fi
 
   if [[ "$line_lower" == *"scheduled job start_"* ]]; then
@@ -2026,7 +2041,7 @@ recover_orphan_sidecars()
       # Don't send notification here if we already sent recording_live_started
       if [[ -n "${JOB_LIVE_SENT[$job]:-}" ]]; then
         log "Skipping scheduled job notification - already sent recording_live_started for job $job"
-        update_size; continue
+        line_done; continue
       fi
 
       declare -A INFO=()
@@ -2072,14 +2087,14 @@ recover_orphan_sidecars()
 
         post_action "recording_started" "${args[@]}"
         set_job_status "$job" "recording_started"
-        update_size; continue
+        line_done; continue
       fi
 
       if [[ "$line_lower" == *"completed successfully"* ]]; then
         # This is just job scheduling completion, not recording completion
         # Don't send a notification for this
         log "Scheduled job completed successfully (job setup): $job"
-        update_size; continue
+        line_done; continue
       fi
     fi
   fi
@@ -2091,8 +2106,8 @@ recover_orphan_sidecars()
   #   chan="$(echo "${BASH_REMATCH[2]}" | trim)"
   #   when="$(echo "${BASH_REMATCH[3]}" | trim)"
   #   post_action "recording_scheduled" program "$prog" channel "$chan" scheduled_at "$when"
-  #   update_size; continue
+  #   line_done; continue
   # fi
 
-  update_size
-done < <(stdbuf -oL -eL tail -Fn0 $START_OPT "$LOG_FILE")
+  line_done
+done < <(exec python3 "$(dirname "$0")/log_follow.py" "$LOG_FILE" "$RESUME")

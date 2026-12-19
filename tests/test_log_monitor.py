@@ -37,35 +37,44 @@ class LogMonitor(unittest.TestCase):
         self.log = os.path.join(self.dir, "server.log")
         open(self.log, "w").close()
         self.schedules = os.path.join(self.dir, "schedules.json")
-        env = dict(os.environ, LOG=self.log, LOG_DIR=self.dir, STATE_FILE=self.dir + "/seek",
+        self.env = dict(os.environ, LOG=self.log, LOG_DIR=self.dir, STATE_FILE=self.dir + "/seek",
                    NOTIFY_URL=f"http://127.0.0.1:{self.hook.server_port}/notify", TZ="America/New_York",
                    SCHEDULES_PATH=self.schedules, SCHEDULES=self.schedules,
                    SNAPPY_API_BASE="http://127.0.0.1:1")  # nothing listens there
-        self.proc = subprocess.Popen(["bash", os.path.join(ROOT, "scripts/log_monitor.sh")], env=env,
+        self.run_monitor()
+
+    def run_monitor(self):
+        self.proc = subprocess.Popen(["bash", os.path.join(ROOT, "scripts/log_monitor.sh")], env=self.env,
                                      start_new_session=True, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
 
-    def tearDown(self):
-        os.killpg(self.proc.pid, 9)
+    def kill(self):
+        try:
+            os.killpg(self.proc.pid, 9)
+        except ProcessLookupError:
+            pass
         self.proc.wait()
+
+    def tearDown(self):
+        self.kill()
         self.hook.shutdown(); self.hook.server_close()
 
     def feed(self, *lines):
-        """Write lines, wait until they are handled, return the new payloads."""
-        before, marker = len(self.posts), "11111111-2222-4333-8444-555555555555"
+        """Write lines, wait until they are handled, return all payloads since the last call."""
+        marker = "11111111-2222-4333-8444-555555555555"
         with open(self.log, "a") as f:
             for line in lines:
                 f.write(f"[2026-12-19T06:00:50.907Z] {line}\n")
             f.write(f'[/SaveTVSeries] starting TV series "m" episode "m" download (job-id: {marker})\n')
         for _ in range(200):
-            if any(p.get("job_id_full") == marker for p in self.posts[before:]):
+            if any(p.get("job_id_full") == marker for p in self.posts):
                 break
             if self.proc.poll() is not None:
                 self.fail("log_monitor died")
             time.sleep(0.1)
         else:
             self.fail("log_monitor did not get through the lines")
-        new = [p for p in self.posts[before:] if p.get("job_id_full") != marker]
+        new = [p for p in self.posts if p.get("job_id_full") != marker]
         del self.posts[:]
         return new
 
@@ -171,6 +180,72 @@ class LogMonitor(unittest.TestCase):
         p, = self.feed(f"[/ScheduleRecording] scheduled job callback: starting Late Start on US: Test Chan (job-id: {JOB})")
         self.assertEqual((p["action"], p["start_local"]), ("recording_started", "2026-12-19 01:00 AM EST"))
         self.assertEqual(self.finish(STEM)[0]["desc"], "S5 E12 The Title\nThe plot.")
+
+
+    # ---- restarts ----
+
+    def rotate(self):
+        """What the CLI does at start, at midnight and at a size limit."""
+        os.rename(self.log, os.path.join(self.dir, "20261219-0000-01-server.log"))
+        open(self.log, "w").close()
+
+    def write(self, *lines):
+        with open(self.log, "a") as f:
+            f.writelines(line + "\n" for line in lines)
+
+    def finish_lines(self):
+        with open(os.path.join(self.dir, STEM + ".mkv"), "w") as f:
+            f.write("x")
+        return f"[remux] ffmpeg exited with code 0 for {STEM}.ts", f"[remux] deleted: {self.dir}/{STEM}.ts"
+
+    def test_events_while_stopped_are_sent_once_and_still_know_the_job(self):
+        self.start()
+        for rotated in (False, True):
+            with self.subTest(rotated=rotated):
+                self.assertEqual(self.actions(f'[recordings] job {JOB} "X": the source dropped (reset) before its end time — carrying '
+                                              'on into part 2 once a connection is free: f.ts'), ["recording_interrupted"])
+                self.kill()
+                # Only reported when the interruption before the restart is remembered.
+                self.write(f'[recordings] job {JOB} "X": part 2 is recording after 1 tries — about 5 s after the source dropped')
+                if rotated:
+                    self.rotate()
+                self.run_monitor()
+                p, = self.feed("later line")
+                self.assertEqual((p["action"], p["program"], p["channel"]), ("recording_resumed", "Drops Midway", "US: Test Chan"))
+                self.kill(); self.run_monitor()
+                self.assertEqual(self.feed("later line"), [])
+
+    def test_rotation_while_running(self):
+        self.start()
+        one, two = self.finish_lines()
+        self.write(one)
+        self.rotate()
+        p, = self.feed(two)
+        self.assertEqual(p["action"], "recording_completed")
+
+    def test_a_line_that_kills_the_monitor_is_skipped_the_second_time(self):
+        self.start()
+        self.kill()
+        inode, at = os.stat(self.log).st_ino, os.path.getsize(self.log)
+        one, two = self.finish_lines()
+        self.write(one, two)
+        a, b = at + len(one) + 1, at + len(one) + len(two) + 2
+        for state, expected in (("doing", ["recording_completed"]), ("retry", [])):
+            with open(self.dir + "/seek", "w") as f:
+                f.write(f"{inode} {a} {b} {state}\n")
+            self.run_monitor()
+            self.assertEqual(self.actions("later line"), expected, state)
+            self.kill()
+
+    def test_unusable_position_starts_at_the_end(self):
+        self.kill()
+        self.write(*self.finish_lines())
+        for text in ("", "garbage", "1 2 3 done", f"{os.stat(self.log).st_ino} 5 999999 done"):
+            with open(self.dir + "/seek", "w") as f:
+                f.write(text)
+            self.run_monitor()
+            self.assertEqual(self.feed("later line"), [], text)
+            self.kill()
 
 
 if __name__ == "__main__":
