@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
-import json, os, time, urllib.parse, re, logging, subprocess, sys
+import glob, json, os, time, urllib.parse, re, logging, subprocess, sys
 from datetime import datetime, timezone, timedelta
 from collections import OrderedDict, deque
 import httpx
@@ -993,8 +993,8 @@ def _as_int(x, default=None):
 
 FFPROBE_BIN = os.environ.get("NOTIFY_FFPROBE", "/usr/local/bin/ffprobe")
 
-def _probe_duration_min(path):
-    """Actual media duration of `path` in whole minutes, or None.
+def _probe_seconds(path):
+    """Actual media duration of `path` in seconds, or None.
 
     Blocking — call via asyncio.to_thread.  Used for *_completed notifications
     because the schedule/EPG window only describes what was *requested*: it
@@ -1016,7 +1016,25 @@ def _probe_duration_min(path):
         secs = float((proc.stdout or "").strip())
     except Exception:
         return None
-    return int(round(secs / 60)) if secs > 0 else None
+    return secs if secs > 0 else None
+
+
+def _missing_seconds(payload, path, seconds):
+    """How much of a finished recording or catch-up is not in its file, when that is worth telling.
+
+    The CLI (2.0.7) reports nothing when a source goes silent for a while, when it drops in the
+    last minute of a recording, or when a catch-up is cut off. A recording in several parts has
+    had its own messages."""
+    _, start, end = _recording_window(path)
+    if payload.get("recorded_from") != "window":  # a live recording; "window" is a catch-up
+        start = _as_int(payload.get("recorded_from"))
+    if not seconds or not start or not end or payload.get("cancelled") or payload.get("part"):
+        return 0
+    if glob.glob(glob.escape(os.path.splitext(path)[0]) + ".part*"):
+        return 0
+    expected = min(end, time.time()) - start
+    missing = expected - seconds
+    return missing if missing >= max(30, expected * 0.02) else 0
 
 @app.post('/notify')
 async def notify(request: Request):
@@ -1370,6 +1388,7 @@ async def _handle_notify(request: Request):
     # renamed it), and the remuxed .mkv if we were handed the pre-remux .ts.
     # Only ever raise the number: a still-being-written file probes short, so
     # a mid-remux race falls back to the window instead of under-reporting.
+    missing_sec = 0
     if action.endswith("_completed"):
         _raw_file = (payload or {}).get("file")
         _cands = [_c for _c in (_raw_file, filepath) if _c]
@@ -1377,7 +1396,10 @@ async def _handle_notify(request: Request):
             if _c.endswith(".ts"):
                 _cands.append(_c[:-3] + ".mkv")
         for _cand in _cands:
-            _probed = await asyncio.to_thread(_probe_duration_min, _cand)
+            _seconds = await asyncio.to_thread(_probe_seconds, _cand)
+            if _seconds and action == "recording_completed":
+                missing_sec = _missing_seconds(payload, _cand, _seconds)
+            _probed = int(round(_seconds / 60)) if _seconds else None
             if _probed and (not duration_min or _probed > duration_min):
                 duration_min = _probed
                 logger.debug("Duration from file probe", f"{_probed} min | {_cand}")
@@ -1505,6 +1527,8 @@ async def _handle_notify(request: Request):
         if action in ("recording_completed", "catchup_completed", "movie_completed", "series_completed"):
             if duration_min: tail.append(f"⏱️ {duration_min} min")
             if filepath:     tail.append(f"📁 {filepath}")
+        if missing_sec:
+            lines.append(f"\n⚠️ About {max(1, round(missing_sec / 60))} min of video is missing: the stream was interrupted")
 
         if action == "comskip_completed":
             edl_flag = str((payload or {}).get("edl", "")).lower()
