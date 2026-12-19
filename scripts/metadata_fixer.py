@@ -207,8 +207,8 @@ def _parse_airtime_digits(airtime_str):
     Returns 12-digit string like '202603252000' (YYYYMMDDHHmm) or None.
 
     The timeshift URL encodes air time in the PROVIDER's server timezone
-    (Xtream server_info.timezone, e.g. Europe/London for Veil and Endurance,
-    UTC for Nebula). Prefer _airtime_epoch() when that timezone is known; raw
+    (Xtream server_info.timezone, e.g. Europe/London for Beta and Gamma,
+    UTC for Alpha). Prefer _airtime_epoch() when that timezone is known; raw
     digits are only a fallback and collide whenever the provider's timezone
     differs from the EPG entry's offset.
     """
@@ -679,7 +679,7 @@ def fix_file(filepath):
         provider_channel_name = None
         if xtream_cache and provider_domain and stream_id:
             epg_channel_id = xtream_cache.lookup(provider_domain, stream_id)
-            # Get the provider-specific channel name (e.g. "Bravo East" from Nebula)
+            # Get the provider-specific channel name (e.g. "Bravo East" from Alpha)
             # This is more accurate than EPG display names which are generic
             raw_name = xtream_cache.lookup_name(provider_domain, stream_id)
             # Strip common country/region prefixes (e.g. "US : Bravo East" → "Bravo East")
@@ -691,7 +691,7 @@ def fix_file(filepath):
         if (xtream_cache and not epg_channel_id and hasattr(xtream_cache, "lookup_by_name")
                 and data.get("channel_name", "").strip()):
             by_epg = {}
-            for h in xtream_cache.lookup_by_name(data["channel_name"]):
+            for h in xtream_cache.lookup_by_name(data["channel_name"], data.get("playlistName")):
                 if h[2]:
                     by_epg.setdefault(h[2].lower(), []).append(h)
             if len(by_epg) == 1:

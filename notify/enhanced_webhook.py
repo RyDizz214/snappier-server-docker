@@ -506,8 +506,8 @@ def _parse_airtime_digits(airtime_str):
     Returns 12-digit string like '202603252000' (YYYYMMDDHHmm) or None.
 
     IMPORTANT: The timeshift URL encodes air time in the PROVIDER's server
-    timezone (Xtream server_info.timezone, e.g. Europe/London for Veil and
-    Endurance, UTC for Nebula). Prefer _airtime_epoch() when that timezone is
+    timezone (Xtream server_info.timezone, e.g. Europe/London for Beta and
+    Gamma, UTC for Alpha). Prefer _airtime_epoch() when that timezone is
     known; raw digits are only a fallback and collide whenever the provider's
     timezone differs from the EPG entry's offset.
     """
@@ -552,7 +552,7 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
     given, picks the programme currently airing at that timestamp.
     *provider_tz* (the provider's server_info.timezone) turns the airtime into
     an exact instant; without it we fall back to comparing raw digits.
-    *provider_source* (e.g. "Veil") prefers same-source entries when a channel
+    *provider_source* (e.g. "Beta") prefers same-source entries when a channel
     has multiple EPG sources.
     """
     if not epg_channel_id:
@@ -620,7 +620,7 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
         # Phase 1 (digit matching from timeshift URL airtime) — primary strategy.
         # When provider_source is known, prefer entries from that source to
         # avoid digit collisions between different-timezone EPG sources
-        # (e.g. Nebula -0400 vs Veil +0000 both having digits '202603252000').
+        # (e.g. Alpha -0400 vs Beta +0000 both having digits '202603252000').
         if best is None and air_digits is not None and air_epoch is None:
             source_match = None   # best match from same source as provider
             source_match_pri = 999
@@ -861,21 +861,23 @@ def _title_key(value):
     return re.sub(r'[^a-z0-9]', '', _str(value).lower())
 
 
-async def _resolve_channel_by_name(names, title, w_start, w_end):
+async def _resolve_channel_by_name(names, title, w_start, w_end, playlist=None):
     """Identify the provider stream from the recording's channel name.
 
     Returns (provider_domain, stream_id, epg_channel_id) or None. A name that
     several EPG channels share (e.g. a US and a CA feed) is only accepted when
-    exactly one of them airs *title* inside the recording window. When several
-    providers carry that one EPG channel, provider_domain and stream_id are
-    None: the channel is known, which provider recorded it is not.
+    exactly one of them airs *title* inside the recording window, or when the
+    ones that do are each a different provider's ID for it. *playlist* (the CLI
+    sidecar's playlistName) narrows the search to the provider recorded from.
+    When several providers carry the channel, provider_domain and stream_id
+    are None: the channel is known, which provider recorded it is not.
     """
     if not _xtream_cache or not hasattr(_xtream_cache, 'lookup_by_name'):
         return None
     for name in names:
         if not name:
             continue
-        hits = [h for h in await asyncio.to_thread(_xtream_cache.lookup_by_name, name) if h[2]]
+        hits = [h for h in await asyncio.to_thread(_xtream_cache.lookup_by_name, name, playlist) if h[2]]
         by_epg = {}
         for h in hits:
             by_epg.setdefault(h[2].lower(), []).append(h)
@@ -902,6 +904,11 @@ async def _resolve_channel_by_name(names, title, w_start, w_end):
         ]
         if len(survivors) == 1:
             return pick(survivors[0])
+        domains = [{d for d, _, _ in epg_hits} for epg_hits in survivors]
+        if survivors and sum(map(len, domains)) == len(set().union(*domains)):
+            # No provider has two of them, so this is one channel under each
+            # provider's own ID. Take the first configured provider's.
+            return None, None, survivors[0][0][2]
         logger.debug("Channel name ambiguous", f"name={name}, epg_ids={sorted(by_epg)}, airing_title={len(survivors)}")
     return None
 
@@ -1364,11 +1371,11 @@ async def notify(request: Request):
     if _xtream_cache and provider_domain and stream_id:
         # Run in thread to avoid blocking the event loop during cache refresh (~7s)
         epg_channel_id = await asyncio.to_thread(_xtream_cache.lookup, provider_domain, stream_id)
-        # Get the provider-specific channel name (e.g. "Bravo East" from Nebula)
+        # Get the provider-specific channel name (e.g. "Bravo East" from Alpha)
         raw_name = await asyncio.to_thread(_xtream_cache.lookup_name, provider_domain, stream_id)
         if raw_name:
             provider_channel_name = re.sub(r'^[A-Z]{2,3}\s*:\s*', '', raw_name).strip() or raw_name
-        # Get the EPG source name (e.g. "Nebula") to prefer same-source EPG entries
+        # Get the EPG source name (e.g. "Alpha") to prefer same-source EPG entries
         provider_source_name = await asyncio.to_thread(_xtream_cache.lookup_provider_name, provider_domain)
         provider_tz = await asyncio.to_thread(_xtream_cache.lookup_timezone, provider_domain)
         if epg_channel_id:
@@ -1384,7 +1391,8 @@ async def notify(request: Request):
     if not epg_channel_id and _xtream_cache and rec_start is not None:
         upstream = await asyncio.to_thread(_read_upstream_sidecar, rec_file) or {}
         hit = await _resolve_channel_by_name(
-            [_str(upstream.get('channel_name')), rec_chan], title, rec_start, rec_end)
+            [_str(upstream.get('channel_name')), rec_chan], title, rec_start, rec_end,
+            _str(upstream.get('playlistName')))
         if hit:
             provider_domain, stream_id, epg_channel_id = hit
             if provider_domain:
@@ -1490,7 +1498,7 @@ async def notify(request: Request):
         (payload or {}).get("ch"),
         (payload or {}).get("channel_name"),
         (payload or {}).get("channelClean"),
-        # Provider-specific name from Xtream API (e.g. "Bravo East" from Nebula)
+        # Provider-specific name from Xtream API (e.g. "Bravo East" from Alpha)
         # takes priority over generic EPG display names (e.g. "Bravo HD")
         provider_channel_name,
         (meta or {}).get("channelName"),
