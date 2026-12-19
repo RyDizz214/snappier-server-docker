@@ -655,6 +655,10 @@ def fix_file(filepath):
         print(f"[metadata_fixer] WARN: cannot read {os.path.basename(filepath)}: {e}")
         return False
 
+    if not isinstance(data, dict):
+        return False
+    original = dict(data)
+
     filename = os.path.basename(filepath)
     modified = False
     channel_enriched = None  # Track if we just added a channel name
@@ -796,6 +800,18 @@ def fix_file(filepath):
 
     # ── Write back if anything changed ───────────────────────────────────
     if modified:
+        # The EPG lookup can take 15s, and the CLI adds to this file meanwhile
+        # (its comskip result). Apply our changes to what is there now.
+        changes = {k: v for k, v in data.items() if original.get(k) != v}
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                current = json.load(f)
+            if isinstance(current, dict):
+                data = {**current, **changes}
+        except FileNotFoundError:
+            return False  # removed meanwhile; do not bring it back
+        except (json.JSONDecodeError, OSError):
+            pass
         tmp_path = filepath + ".tmp"
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -840,6 +856,29 @@ def _get_existing_uuids():
     return uuids
 
 
+_FILENAME_TIME_RE = re.compile(r"\d{8}T\d{6}[+-]\d{4}")
+ORPHAN_GRACE_SEC = 3600
+
+
+def _may_still_record(filepath):
+    """True while a sidecar without a recording may still get one.
+
+    The CLI writes the sidecar first, and since 2.0.7 keeps retrying a source
+    that does not answer until the programme's end, with no media file on disk.
+    The end time is the last timestamp in the filename (old-style catch-ups
+    have only their download time there, which is just as good a bound).
+    """
+    now = time.time()
+    times = _FILENAME_TIME_RE.findall(os.path.basename(filepath))
+    last = _parse_epg_timestamp(times[-1]) if times else None
+    if last is not None and now < last + ORPHAN_GRACE_SEC:
+        return True
+    try:
+        return now - os.path.getmtime(filepath) < ORPHAN_GRACE_SEC
+    except OSError:
+        return True
+
+
 def cleanup_orphans():
     """Remove metadata files whose recording no longer exists. Returns count removed."""
     pattern = os.path.join(METADATA_DIR, "*.meta.json")
@@ -855,7 +894,7 @@ def cleanup_orphans():
         if not m:
             continue
         uuid = m.group(0).lower()
-        if uuid not in existing:
+        if uuid not in existing and not _may_still_record(fp):
             try:
                 os.unlink(fp)
                 removed += 1
@@ -864,14 +903,28 @@ def cleanup_orphans():
     return removed
 
 
+_scan_errors = set()  # (path, mtime) already logged
+
+
 def scan():
     """Scan metadata directory: fix/enrich files and clean up orphans."""
     pattern = os.path.join(METADATA_DIR, "*.meta.json")
     files = glob.glob(pattern)
     fixed = 0
     for fp in files:
-        if fix_file(fp):
-            fixed += 1
+        # One unreadable sidecar must not keep the others from being handled.
+        try:
+            if fix_file(fp):
+                fixed += 1
+        except Exception as e:
+            try:
+                key = (fp, os.path.getmtime(fp))
+            except OSError:
+                continue
+            if key not in _scan_errors:
+                _scan_errors.add(key)
+                print(f"[metadata_fixer] ERROR in {os.path.basename(fp)}, skipped: {type(e).__name__}: {e}")
+                sys.stdout.flush()
     return fixed, len(files)
 
 
