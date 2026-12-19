@@ -82,7 +82,7 @@ args=sys.argv[1:]
 d={}
 it=iter(args)
 for k,v in zip(it,it):
-    d[k]=v
+    d[k]=v.replace("\x1f","\n")  # see lookup_schedule
 print(json.dumps(d, ensure_ascii=False))
 PY
 }
@@ -94,19 +94,17 @@ post_action() {
   log "POST → $NOTIFY_URL : $body"
 
   # Retry configuration
-  local max_attempts="${NOTIFY_RETRY_ATTEMPTS:-3}"
+  local max_attempts=2
   local retry_delay="${NOTIFY_RETRY_DELAY:-2}"
+  # Any action can be the first one after an EPG refresh, when the webhook
+  # reloads its caches (~15s). A shorter limit gives up while the webhook is
+  # still working, and the retry then sends the same message from its other
+  # worker. Pushover outages are retried by the webhook itself, not here.
+  local timeout=45
   local attempt=1
 
   while [[ $attempt -le $max_attempts ]]; do
     # Use -f to fail on HTTP errors, capture output and exit code
-    # Increase timeout for actions that do EPG/TMDB enrichment (metadata lookups take time)
-    local timeout=12  # Default 12s (uvicorn timeout-keep-alive is 30s)
-    if [[ "$action" == movie_* || "$action" == series_* || "$action" == catchup_* || "$action" == comskip_* || "$action" == recording_completed ]]; then
-      timeout=45  # Accommodate Xtream cache refresh (~7s) + EPG cache reload (~18s) + enrichment
-      max_attempts=2  # Reduce retries since timeout is higher
-    fi
-
     set +e  # Temporarily disable exit-on-error
     response=$(curl -fsS -m "$timeout" \
       -H 'Content-Type: application/json' \
@@ -414,7 +412,7 @@ lookup_schedule(){
   local job="$1"
   local file_hint="${2:-}"
   python3 - "$job" "$file_hint" <<'PY'
-import json, sys, os, glob
+import json, sys, os, glob, re
 job = sys.argv[1]
 file_hint = sys.argv[2] if len(sys.argv) > 2 else ""
 program = channel = when = when_end = desc = year = movie_type = ""
@@ -481,6 +479,9 @@ if not program and file_hint:
             continue
 
 for key, value in (("program", program), ("channel", channel), ("start_time", when), ("end_time", when_end), ("description", desc), ("year", year), ("type", movie_type)):
+    # The shell reads this line by line. Newlines travel as \x1f and are
+    # restored in post_kv, or descriptions would be cut to their first line.
+    value = re.sub(r"\r?\n|\r", "\x1f", str(value or ""))
     print(f"{key}={value}")
 PY
 }
@@ -741,7 +742,13 @@ declare -A JOB_TYPE=()          # job_id -> content type/genre for movies
 declare -A JOB_AIRTIME=()       # job_id -> air time from timeshift URL (YYYY-MM-DD:HH-MM)
 declare -A JOB_PROVIDER=()      # job_id -> provider domain from timeshift URL
 declare -A JOB_STREAM_ID=()     # job_id -> stream ID from timeshift URL
-declare -A REMUX_EXIT_CODE=()   # ts_filename -> exit code from [remux] ffmpeg exited event
+declare -A REMUX_EXIT_CODE=()   # ts basename -> exit code from [remux] ffmpeg exited event
+declare -A FILE_DONE=()         # ts basename -> completion/failure already sent for that file
+declare -A JOB_GAP=()           # job_id -> "told" or "quiet" while it is not receiving video
+declare -A JOB_GAP_COUNT=()     # job_id -> interruptions reported so far
+declare -A JOB_USER_CANCEL=()   # job_id -> 1 once the user cancelled it
+declare -A JOB_LAST_ERROR=()    # job_id -> last reason the source gave for not sending video
+MAX_GAP_NOTICES=3               # per job, so a flapping stream cannot flood the phone
 
 PENDING_LIVE_PROGRAM=""
 PENDING_LIVE_CHANNEL=""
@@ -775,11 +782,12 @@ delete_schedule_entry(){
 
   # Call the DELETE endpoint and capture HTTP status code separately
   # Use -w to get status code without -f flag (which crashes on 4xx/5xx)
-  local http_code response
-  local -a curl_opts=(-sS -k -X DELETE -w "\n%{http_code}")
+  local http_code response curl_exit=0
+  local -a curl_opts=(-sS -k --connect-timeout 5 -m 15 -X DELETE -w "\n%{http_code}")
   [[ -n "$api_token" ]] && curl_opts+=(-H "x-api-token: $api_token")
-  response=$(curl "${curl_opts[@]}" "$url" 2>&1)
-  local curl_exit=$?
+  # "|| curl_exit" matters: under set -e a failed curl would end log_monitor,
+  # and with it every later notification.
+  response=$(curl "${curl_opts[@]}" "$url" 2>&1) || curl_exit=$?
 
   # Extract status code from last line
   http_code=$(echo "$response" | tail -n1)
@@ -1235,7 +1243,7 @@ while IFS= read -r line; do
     fi
 
     # Store the remux exit code for validation when we see the delete event
-    REMUX_EXIT_CODE["$ts"]="$code"
+    REMUX_EXIT_CODE["${ts##*/}"]="$code"
 
     # Only send notification on FAILURE (code != 0)
     # Success notifications will be sent by remux delete handler
@@ -1314,7 +1322,14 @@ while IFS= read -r line; do
     kind="${M[kind]:-recording}"
 
     # Validate the remux exit code - should have already seen a successful exit event
-    prior_exit_code="${REMUX_EXIT_CODE["$ts"]:-}"
+    # (the exit line logs a bare filename, the delete line a full path)
+    ts_base="${ts##*/}"
+    prior_exit_code="${REMUX_EXIT_CODE["$ts_base"]:-}"
+    unset 'REMUX_EXIT_CODE[$ts_base]'
+
+    # A recording whose source dropped continues in <name>.part2.ts, part3 ...
+    part=""
+    if [[ "$ts_base" =~ \.part([0-9]+)\.ts$ ]]; then part="${BASH_REMATCH[1]}"; fi
     if [[ -z "$prior_exit_code" ]]; then
       log "WARNING: Delete event for $ts but no prior exit event in logs"
     elif [[ "$prior_exit_code" != "0" ]]; then
@@ -1392,11 +1407,13 @@ while IFS= read -r line; do
     # Send notification with complete metadata
     if [[ -n "$uuid" ]]; then
       # Check for duplicate notifications before sending
-      current_status="$(get_job_status "$uuid")"
-      if [[ "$current_status" == "$action" ]]; then
-        log "Skipping duplicate action '$action' for job $uuid (already completed)"
+      # (recordings per file, as each part of an interrupted one is its own
+      # file; the rest per job, as their own Save* handlers may have sent it)
+      if [[ "${FILE_DONE["$ts_base"]:-}" == "$action" || ( "$kind" != "recording" && "$(get_job_status "$uuid")" == "$action" ) ]]; then
+        log "Skipping duplicate action '$action' for $ts_base (already sent)"
         update_size; continue
       fi
+      FILE_DONE["$ts_base"]="$action"
 
       # Lookup schedule to get description metadata
       declare -A REMUX_SCHED=()
@@ -1443,6 +1460,12 @@ while IFS= read -r line; do
         args+=(start_local "$start_local")
       fi
       args+=(file "$final_file")
+      [[ -n "$part" ]] && args+=(part "$part")
+      if [[ -n "${JOB_USER_CANCEL[$uuid]:-}" ]]; then
+        args+=(cancelled 1)
+      elif [[ -n "${JOB_GAP[$uuid]:-}" ]]; then
+        args+=(ended_early 1)  # dropped, and never came back
+      fi
       append_stream_meta args "$uuid"
       post_action "$action" "${args[@]}"
       set_job_status "$uuid" "$action"
@@ -1476,6 +1499,93 @@ recover_orphan_sidecars()
     update_size; continue
   fi
 
+  # 5a) Live recordings that are not getting any video. The CLI (2.0.7+) keeps
+  # retrying on its own and ends with a normal "completed", so without these the
+  # owner never hears about the gap, or that nothing was recorded at all.
+  if [[ "$line" =~ Cancelling\ scheduled\ live\ TV\ recording\ ([A-Fa-f0-9-]{36}) ]]; then
+    JOB_USER_CANCEL["${BASH_REMATCH[1]}"]=1
+    update_size; continue
+  fi
+
+  if [[ "$line" =~ \[recordings\]\ job\ ([A-Fa-f0-9-]{36})\ \"(.*)\":?\ (.+)$ ]]; then
+    job="${BASH_REMATCH[1]}"; job_title="${BASH_REMATCH[2]}"; what="${BASH_REMATCH[3]}"
+    action=""; detail=""; reason=""
+    if [[ "$what" =~ Error\ opening\ input\ files:\ (.*)\)\ —\ trying\ again ]]; then
+      reason="${BASH_REMATCH[1]}"
+      JOB_LAST_ERROR["$job"]="$reason"
+    fi
+
+    if [[ "$what" == *"is recording after"* || "$what" == "is recording"* || "$what" =~ ^part\ [0-9]+\ is\ recording ]]; then
+      if [[ "${JOB_GAP[$job]:-}" == "told" ]]; then
+        action="recording_resumed"
+        [[ "$what" =~ —\ (.+)$ ]] && detail="Recording again ${BASH_REMATCH[1]}"
+      fi
+      unset 'JOB_GAP[$job]'
+    elif [[ -z "${JOB_GAP[$job]:-}" ]]; then
+      # A drop is reported at once: it splits the file. A source that has not
+      # answered yet gets two tries first, which covers most slow starts.
+      if [[ "$what" =~ source\ dropped.*carrying\ on\ into\ part\ ([0-9]+) ]]; then
+        action="recording_interrupted"
+        detail="The stream dropped. Still trying; the rest will be saved as part ${BASH_REMATCH[1]}."
+      elif [[ "$what" =~ nothing\ to\ record\ came\ from\ the\ source.*\(try\ ([0-9]+)\) ]] && (( BASH_REMATCH[1] >= 3 )); then
+        action="recording_interrupted"
+        detail="Nothing is being recorded yet: the provider is not sending video. Still trying."
+      fi
+      if [[ -n "$action" ]]; then
+        JOB_GAP_COUNT["$job"]=$(( ${JOB_GAP_COUNT[$job]:-0} + 1 ))
+        if (( JOB_GAP_COUNT[$job] > MAX_GAP_NOTICES )); then
+          log "Not sending $action for job $job (already sent $MAX_GAP_NOTICES)"
+          action=""
+          JOB_GAP["$job"]="quiet"
+        else
+          JOB_GAP["$job"]="told"
+        fi
+      fi
+    fi
+
+    if [[ -n "$action" ]]; then
+      declare -a gap_args=(job_id "$(shorten_job "$job")" job_id_full "$job" program "${JOB_PROGRAM[$job]:-$job_title}")
+      [[ -n "${JOB_CHANNEL[$job]:-}" ]] && gap_args+=(channel "${JOB_CHANNEL[$job]}")
+      [[ -n "$detail" ]] && gap_args+=(detail "$detail")
+      [[ -n "$reason" ]] && gap_args+=(error "$reason")
+      post_action "$action" "${gap_args[@]}"
+    fi
+    update_size; continue
+  fi
+
+  # Gave up with no file at all. "[finalize] ... nothing usable" only comes at
+  # the scheduled end, so it is the backstop for anything the first line missed.
+  no_output=""
+  if [[ "$line" =~ \[saveLiveWithFFmpeg\]\ job\ ([A-Fa-f0-9-]{36})\ produced\ NO\ output\ file\ \(exit\ code\ ([0-9]+)\):\ (.+\.ts) ]]; then
+    no_output="${BASH_REMATCH[1]}"; code="${BASH_REMATCH[2]}"; file="${BASH_REMATCH[3]}"
+  elif [[ "$line" =~ \[finalize\]\ job\ ([A-Fa-f0-9-]{36}):\ nothing\ usable\ was\ recorded\ \([^\)]*\):\ (.+\.ts) ]]; then
+    no_output="${BASH_REMATCH[1]}"; code=""; file="${BASH_REMATCH[2]}"
+    # Catch-ups report their own failure through their exit code.
+    [[ "${JOB_KIND[${no_output}]:-}" == "recording" ]] || no_output=""
+  fi
+  if [[ -n "$no_output" ]]; then
+    job="$no_output"
+    status="$(get_job_status "$job")"
+    if [[ "$file" =~ \.part[0-9]+\.ts$ ]]; then
+      log "No usable file for a later part of job $job; the earlier part still completes: $file"
+    elif [[ -n "${JOB_USER_CANCEL[$job]:-}" || "$status" == *_failed || "$status" == *_completed || "$status" == "recording_cancelled" ]]; then
+      log "No usable file for job $job, already handled (status=${status:-none}, cancelled=${JOB_USER_CANCEL[$job]:-0})"
+    else
+      declare -A M=()
+      while IFS='=' read -r k v; do M["$k"]="$v"; done < <(parse_ts_meta "$file")
+      program="${JOB_PROGRAM[$job]:-${M[program]:-Unknown}}"
+      channel="${JOB_CHANNEL[$job]:-$(clean_channel "${M[channel]:-}")}"
+      declare -a fail_args=(job_id "$(shorten_job "$job")" job_id_full "$job" program "$program" file "$file")
+      [[ -n "$channel" ]] && fail_args+=(channel "$channel")
+      [[ -n "$code" ]] && fail_args+=(exit_code "$code")
+      fail_args+=(error "Nothing was recorded${JOB_LAST_ERROR[$job]:+: ${JOB_LAST_ERROR[$job]}}")
+      post_action "recording_failed" "${fail_args[@]}"
+      set_job_status "$job" "recording_failed"
+      unset 'JOB_GAP[$job]'
+    fi
+    update_size; continue
+  fi
+
   # 5b) Comskip finished -> notify on commercial-detection completion/failure
   # (mirrors uhf-server 2.0.0's per-recording push notification when comskip finishes)
   if [[ "$line" =~ \[comskip\]\ finished\ (.+\.mkv)\ code=([0-9]+)\ edl=(true|false) ]]; then
@@ -1497,13 +1607,20 @@ recover_orphan_sidecars()
     fi
     [[ -n "$channel" ]] && channel="$(clean_channel "$channel")"
 
+    # Comskip exits 1 when it ran fine and found no commercials. The CLI still
+    # says edl=true then (the .edl exists but is empty). Real errors give other
+    # codes (255 unreadable file, 137 killed) or write no .edl.
     if [[ "$code" == "0" ]]; then
       action="comskip_completed"
+    elif [[ "$code" == "1" && "$edl" == "true" ]]; then
+      action="comskip_completed"
+      edl="false"
     else
       action="comskip_failed"
     fi
 
     declare -a payload_args=(exit_code "$code" edl "$edl" file "$file")
+    if [[ "$file" =~ \.part([0-9]+)\.mkv$ ]]; then payload_args+=(part "${BASH_REMATCH[1]}"); fi
     if [[ -n "$uuid" ]]; then
       payload_args+=(job_id "$(shorten_job "$uuid")" job_id_full "$uuid")
       # Lets the webhook resolve the real channel/airtime (catch-up filenames
@@ -1579,11 +1696,14 @@ recover_orphan_sidecars()
 
     remember_job "$job_uuid" "recording" "$prog" "$chan"
 
-    when_resolved="$(resolve_timestamp "$when" "${JOB_START_RAW[$job_uuid]:-${JOB_SCHEDULED_AT[$job_uuid]:-}}")"
-    when_fmt="$(format_schedule_time "$when_resolved" "$when")"
-    [[ -z "$when_fmt" ]] && when_fmt="$when_resolved"
-
-    JOB_SCHEDULED_AT["$job_uuid"]="$when_fmt"
+    # $when is when the recording ENDS. The start time was set by the
+    # "scheduling start_" line just before; do not overwrite it.
+    if [[ -z "${JOB_END_RAW[$job_uuid]:-}" ]]; then
+      when_resolved="$(resolve_timestamp "$when" "")"
+      when_fmt="$(format_schedule_time "$when_resolved" "$when")"
+      JOB_END_RAW["$job_uuid"]="$when_resolved"
+      JOB_END_LOCAL["$job_uuid"]="${when_fmt:-$when_resolved}"
+    fi
     if [[ "$(get_job_status "$job_uuid")" != "recording_scheduled" ]]; then
       set_job_status "$job_uuid" "recording_scheduled"
     fi
