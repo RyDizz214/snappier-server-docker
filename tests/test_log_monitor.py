@@ -126,6 +126,7 @@ class LogMonitor(unittest.TestCase):
         self.assertIn("part 2", p["detail"])
         self.assertEqual(self.actions("GET /serverStats 200"), [])
         done = self.finish(STEM) + self.finish(STEM + ".part2")
+        self.assertEqual(done[0]["recorded_from"], "1797660050")  # the CLI's own time stamp of the start
         self.assertEqual([(p["action"], p.get("ended_early")) for p in done], [("recording_completed", None)] * 2)
 
     def test_drop_that_never_recovers(self):

@@ -122,6 +122,36 @@ class Delivery(Quiet):
         self.assertIn("The stream dropped.\n⚠️ 502", self.sent[0][1])
         self.assertTrue(self.sent[1][1].startswith("📺 Show (part 2)\n"))
 
+    def test_missing_video_is_mentioned(self):
+        with tempfile.TemporaryDirectory() as d:
+            stem = f"{d}/X--Show--20261219T005954-0500--20261219T010954-0500--{JOB}"
+            start = 1797659994   # the file name's start; it ends 600 s later
+            for seconds, extra, note in ((540, {}, "About 1 min of video is missing"), (240, {}, "About 6 min of video is missing"),
+                                         (580, {}, None), (905, {}, None), (None, {}, None),
+                                         (240, {"recorded_from": str(start + 360)}, None),      # joined late, complete since then
+                                         (240, {"cancelled": "1"}, None), (240, {"recorded_from": ""}, None)):
+                self.sent.clear()
+                self.patch(webhook, "_probe_seconds", lambda path, s=seconds: s)
+                webhook._recent_notifications.clear() if hasattr(webhook, "_recent_notifications") else None
+                self.run_notify({"action": "recording_completed", "job_id_full": f"{JOB}-{seconds}-{extra}", "program": "Show", "channel": "X",
+                                 "file": stem + ".mkv", "recorded_from": str(start), **extra})
+                with self.subTest(seconds=seconds, extra=extra):
+                    if note:
+                        self.assertIn(note, self.sent[0][1])
+                    else:
+                        self.assertNotIn("missing", self.sent[0][1])
+            for seconds, missing in ((240, True), (600, False), (901, False)):
+                self.sent.clear()
+                self.patch(webhook, "_probe_seconds", lambda path, s=seconds: s)
+                self.run_notify({"action": "recording_completed", "recorded_from": "window", "job_id_full": f"{JOB}-c{seconds}", "program": "Show", "channel": "X", "file": stem + ".mkv"})
+                self.assertEqual("About 6 min of video is missing" in self.sent[0][1], missing, seconds)
+            open(stem + ".part2.ts", "w").close()   # the rest is in another file
+            self.sent.clear()
+            self.patch(webhook, "_probe_seconds", lambda path: 240)
+            self.run_notify({"action": "recording_completed", "job_id_full": JOB + "p", "program": "Show", "channel": "X",
+                             "file": stem + ".mkv", "recorded_from": str(start)})
+            self.assertNotIn("missing", self.sent[0][1])
+
     def test_cancelled_recording_is_not_called_complete(self):
         self.run_notify({"action": "recording_completed", "job_id_full": JOB, "program": "Show", "channel": "X", "cancelled": "1"})
         self.assertIn("Cancelled", self.sent[0][0])

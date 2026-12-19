@@ -768,6 +768,7 @@ declare -A JOB_STREAM_ID=()     # job_id -> stream ID from timeshift URL
 declare -A REMUX_EXIT_CODE=()   # ts basename -> exit code from [remux] ffmpeg exited event
 declare -A FILE_DONE=()         # ts basename -> completion/failure already sent for that file
 declare -A JOB_GAP=()           # job_id -> "told" or "quiet" while it is not receiving video
+declare -A JOB_REC_FROM=()      # job_id -> when its recording started (epoch; "window": a catch-up)
 declare -A JOB_GAP_FILE=()      # job_id -> file the recording carries on into
 declare -A JOB_GAP_COUNT=()     # job_id -> interruptions reported so far
 declare -A JOB_USER_CANCEL=()   # job_id -> 1 once the user cancelled it
@@ -838,12 +839,20 @@ delete_schedule_entry(){
   fi
 }
 
+note_start(){  # by the CLI's time stamp: after a restart we may read it late
+  local stamp=""
+  [[ -z "${JOB_REC_FROM[$1]:-}" ]] || return 0
+  [[ "$line" =~ ^\[([0-9-]+T[0-9:.]+Z)\] ]] && stamp="$(date -d "${BASH_REMATCH[1]}" +%s 2>/dev/null || true)"
+  JOB_REC_FROM["$1"]="${stamp:-$EPOCHSECONDS}"
+}
+
 set_job_status(){
   local job="$1" status="$2"
   if [[ -z "$job" || -z "$status" ]]; then
     return
   fi
   JOB_STATUS["$job"]="$status"
+  case "$status" in recording_started|recording_live_started) note_start "$job" ;; esac
 }
 
 get_job_status(){
@@ -879,6 +888,7 @@ while IFS= read -r line; do
   # 1) SaveCatchup start (only record job id now; send START when we get the path from FFmpeg)
   if [[ "$line" =~ \[/SaveCatchup\]\ starting\ catchup\ download\ \(job-id:\ ([A-Fa-f0-9-]+)\) ]]; then
     job="${BASH_REMATCH[1]}"
+    JOB_REC_FROM["$job"]=window  # a catch-up is fetched from the start of its programme
     remember_job "$job" "catchup" "" ""
     # Don't set status here - let FFmpeg download started handler send the notification
     log "catchup job seen (start marker): $job"
@@ -1154,6 +1164,7 @@ while IFS= read -r line; do
     fi
 
     if [[ "$action" == "recording_started" && -n "$job_id_full" ]]; then
+      note_start "$job_id_full"
       if [[ -z "${JOB_LIVE_SENT[$job_id_full]:-}" ]]; then
         now_epoch="$(date +%s)"
         if [[ "$PENDING_LIVE_TS" -gt 0 && $((now_epoch - PENDING_LIVE_TS)) -gt 600 ]]; then
@@ -1496,6 +1507,7 @@ while IFS= read -r line; do
       fi
       args+=(file "$final_file")
       [[ -n "$part" ]] && args+=(part "$part")
+      [[ -n "${JOB_REC_FROM[$uuid]:-}" ]] && args+=(recorded_from "${JOB_REC_FROM[$uuid]}")
       if [[ -n "${JOB_USER_CANCEL[$uuid]:-}" ]]; then
         args+=(cancelled 1)
       elif [[ -n "${JOB_GAP[$uuid]:-}" ]]; then
@@ -1724,6 +1736,7 @@ recover_orphan_sidecars()
       fi
     done < <(resolve_job_meta "$job_uuid")
 
+    [[ -n "$PENDING_LIVE_PROGRAM" ]] && note_start "$job_uuid"
     prog="${PENDING_LIVE_PROGRAM:-${INFO[program]:-Unknown}}"
     chan="${PENDING_LIVE_CHANNEL:-${INFO[channel]:-Unknown}}"
     prog="$(printf '%s' "$prog" | trim)"
