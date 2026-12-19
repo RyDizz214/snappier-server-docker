@@ -207,6 +207,7 @@ start_helpers () {
     supervise log_monitor env \
       NOTIFY_URL="http://${notify_host}:${NOTIFICATION_HTTP_PORT}/notify" \
       LOG_DIR="${LOG_ROOT}" LOG="${SNAP_LOG_FILE}" SCHEDULES_PATH="${SCHEDULES}" \
+      RECORDINGS_DIR="${RECORDINGS_DIR}" \
       /opt/scripts/log_monitor.sh
   fi
 }

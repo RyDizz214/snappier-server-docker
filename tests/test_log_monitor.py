@@ -39,7 +39,7 @@ class LogMonitor(unittest.TestCase):
         self.schedules = os.path.join(self.dir, "schedules.json")
         self.env = dict(os.environ, LOG=self.log, LOG_DIR=self.dir, STATE_FILE=self.dir + "/seek",
                    NOTIFY_URL=f"http://127.0.0.1:{self.hook.server_port}/notify", TZ="America/New_York",
-                   SCHEDULES_PATH=self.schedules, SCHEDULES=self.schedules,
+                   SCHEDULES_PATH=self.schedules, RECORDINGS_DIR=self.dir, SCHEDULES=self.schedules,
                    SNAPPY_API_BASE="http://127.0.0.1:1")  # nothing listens there
         self.run_monitor()
 
@@ -112,6 +112,21 @@ class LogMonitor(unittest.TestCase):
         self.assertEqual([p.get("part") for p in first + second], [None, "2"])
         self.assertEqual({p["action"] for p in first + second}, {"recording_completed"})
         self.assertEqual(self.finish(STEM + ".part2"), [])  # still no duplicates
+
+    def test_reconnect_at_the_first_try_is_not_logged_by_the_cli(self):
+        self.start()
+        drop = (f'[recordings] job {JOB} "Drops Midway": the source dropped (the provider closed it) before its end time — '
+                f'carrying on into part 2 once a connection is free: {STEM}.part2.ts')
+        self.assertEqual(self.actions(drop), ["recording_interrupted"])
+        self.assertEqual(self.actions("GET /serverStats 200"), [])
+        with open(os.path.join(self.dir, STEM + ".part2.ts"), "w") as f:
+            f.write("video")
+        p, = self.feed("GET /serverStats 200")
+        self.assertEqual((p["action"], p["program"]), ("recording_resumed", "Drops Midway"))
+        self.assertIn("part 2", p["detail"])
+        self.assertEqual(self.actions("GET /serverStats 200"), [])
+        done = self.finish(STEM) + self.finish(STEM + ".part2")
+        self.assertEqual([(p["action"], p.get("ended_early")) for p in done], [("recording_completed", None)] * 2)
 
     def test_drop_that_never_recovers(self):
         self.start()

@@ -8,6 +8,7 @@ NOTIFY_URL="${NOTIFY_URL:-http://127.0.0.1:9080/notify}"   # POST target
 STATE_FILE="${STATE_FILE:-${LOG_FILE%/*}/.log_monitor.pos}"
 JOBS_FILE="${JOBS_FILE:-${STATE_FILE%.pos}.jobs}"
 SELF_LOG="${SELF_LOG:-$LOG_DIR/log_monitor.log}"
+RECORDINGS_DIR="${RECORDINGS_DIR:-/root/SnappierServer/Recordings}"
 SERIES_DIR="${SERIES_DIR:-/root/SnappierServer/TVSeries}"
 
 # Derive a proper health URL from NOTIFY_URL's host:port
@@ -71,7 +72,25 @@ save_jobs(){
   (umask 077; printf '%s\n' "$now" >"$JOBS_FILE.tmp") && mv -f "$JOBS_FILE.tmp" "$JOBS_FILE" && SAVED_JOBS="$now" || true
 }
 
+# The CLI logs a reconnect only when it took more than one try. The next part
+# holding video is the proof for the others.
+check_gaps(){
+  local job part
+  for job in "${!JOB_GAP_FILE[@]}"; do
+    part="$RECORDINGS_DIR/${JOB_GAP_FILE[$job]}"
+    if [[ -n "${JOB_GAP[$job]:-}" && ! -s "$part" && ! -s "${part%.ts}.mkv" ]]; then continue; fi
+    if [[ "${JOB_GAP[$job]:-}" == "told" ]]; then
+      local -a gap_args=(job_id "$(shorten_job "$job")" job_id_full "$job" program "${JOB_PROGRAM[$job]:-}"
+                         detail "Recording again$([[ "$part" =~ \.part([0-9]+)\. ]] && echo "; the rest is saved as part ${BASH_REMATCH[1]}").")
+      [[ -n "${JOB_CHANNEL[$job]:-}" ]] && gap_args+=(channel "${JOB_CHANNEL[$job]}")
+      post_action recording_resumed "${gap_args[@]}"
+    fi
+    unset 'JOB_GAP[$job]' 'JOB_GAP_FILE[$job]'
+  done
+}
+
 line_done(){
+  check_gaps
   save_jobs
   mark done
 }
@@ -749,6 +768,7 @@ declare -A JOB_STREAM_ID=()     # job_id -> stream ID from timeshift URL
 declare -A REMUX_EXIT_CODE=()   # ts basename -> exit code from [remux] ffmpeg exited event
 declare -A FILE_DONE=()         # ts basename -> completion/failure already sent for that file
 declare -A JOB_GAP=()           # job_id -> "told" or "quiet" while it is not receiving video
+declare -A JOB_GAP_FILE=()      # job_id -> file the recording carries on into
 declare -A JOB_GAP_COUNT=()     # job_id -> interruptions reported so far
 declare -A JOB_USER_CANCEL=()   # job_id -> 1 once the user cancelled it
 declare -A JOB_LAST_ERROR=()    # job_id -> last reason the source gave for not sending video
@@ -1542,6 +1562,7 @@ recover_orphan_sidecars()
       if [[ "$what" =~ source\ dropped.*carrying\ on\ into\ part\ ([0-9]+) ]]; then
         action="recording_interrupted"
         detail="The stream dropped. Still trying; the rest will be saved as part ${BASH_REMATCH[1]}."
+        [[ "$what" =~ :\ ([^/]+\.ts)$ ]] && JOB_GAP_FILE["$job"]="${BASH_REMATCH[1]}"
       elif [[ "$what" =~ nothing\ to\ record\ came\ from\ the\ source.*\(try\ ([0-9]+)\) ]] && (( BASH_REMATCH[1] >= 3 )); then
         action="recording_interrupted"
         detail="Nothing is being recorded yet: the provider is not sending video. Still trying."
