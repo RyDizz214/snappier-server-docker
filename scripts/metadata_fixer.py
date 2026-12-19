@@ -685,6 +685,22 @@ def fix_file(filepath):
             # Strip common country/region prefixes (e.g. "US : Bravo East" → "Bravo East")
             if raw_name:
                 provider_channel_name = re.sub(r'^[A-Z]{2,3}\s*:\s*', '', raw_name).strip() or raw_name
+        # Since CLI 2.0.7 ffmpeg reads from a local relay, so the wrapper log
+        # has no provider URL. The CLI's sidecar still names the channel the
+        # client recorded from; use it when it identifies one EPG channel.
+        if (xtream_cache and not epg_channel_id and hasattr(xtream_cache, "lookup_by_name")
+                and data.get("channel_name", "").strip()):
+            by_epg = {}
+            for h in xtream_cache.lookup_by_name(data["channel_name"]):
+                if h[2]:
+                    by_epg.setdefault(h[2].lower(), []).append(h)
+            if len(by_epg) == 1:
+                epg_hits = next(iter(by_epg.values()))
+                epg_channel_id = epg_hits[0][2]
+                # Only name the provider when a single one carries the channel.
+                if len({d for d, _, _ in epg_hits}) == 1:
+                    provider_domain, stream_id = epg_hits[0][0], epg_hits[0][1]
+                print(f"[metadata_fixer] Channel resolved by name: '{data['channel_name']}' -> {epg_channel_id}")
         if airtime or epg_channel_id:
             print(f"[metadata_fixer] Timeshift info: airtime={airtime}, provider={provider_domain}, stream_id={stream_id}, epg_channel={epg_channel_id}, provider_name={provider_channel_name}")
             sys.stdout.flush()

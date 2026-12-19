@@ -254,6 +254,41 @@ def parse_timeshift_url(wrapper_log_line):
     return domain, stream_id, airtime
 
 
+def _norm_channel_name(name):
+    """Lowercase alphanumerics only, so the provider's "US: FOX News Channel HD"
+    and the recording filename's "US__FOX_News_Channel_HD" compare equal."""
+    return re.sub(r'[^a-z0-9]', '', (name or '').lower())
+
+
+_name_index = {}          # normalized channel name -> [(domain, stream_id)]
+_name_index_built_at = None
+
+
+def lookup_by_name(channel_name):
+    """Find the streams whose provider channel name matches *channel_name*.
+
+    Since Snappier CLI 2.0.7 ffmpeg reads from a local relay, so the provider
+    URL (and its stream_id) never reaches the logs; the channel name the
+    client recorded is what is left to identify the stream by.
+
+    Returns [(provider_domain, stream_id, epg_channel_id_or_None)], one entry
+    per configured provider stream (streaming-host aliases left out).
+    """
+    global _name_index, _name_index_built_at
+    key = _norm_channel_name(channel_name)
+    if not key:
+        return []
+    refresh()
+    if _name_index_built_at != _last_refresh:
+        primary = {p["domain"] for p in _parse_providers()}
+        index = {}
+        for (domain, sid), name in _channel_names.items():
+            if domain in primary:
+                index.setdefault(_norm_channel_name(name), []).append((domain, sid))
+        _name_index, _name_index_built_at = index, _last_refresh
+    return [(d, s, _cache.get((d, s))) for d, s in _name_index.get(key, [])]
+
+
 def parse_live_url(wrapper_log_line):
     """Extract (provider_domain, stream_id) from an ffmpeg wrapper log line
     containing a live stream URL.

@@ -437,10 +437,11 @@ def _coerce_event(ev):
     subtitle = _str(ev.get('subtitle')) or _str(ev.get('episodeTitle'))
     desc = _str(ev.get('desc')) or _str(ev.get('description'))
     start = ev.get('start') or ev.get('start_ts') or ev.get('startTime')
+    stop = ev.get('stop') or ev.get('end') or ev.get('endTime')
     channel = ev.get('channel') or ev.get('channelName') or ev.get('ch')
     typ = ev.get('type')
     year = ev.get('year') or ev.get('releaseYear')
-    return {'title': title, 'subtitle': subtitle, 'desc': desc, 'start': start, 'channel': channel, 'type': typ, 'year': year}
+    return {'title': title, 'subtitle': subtitle, 'desc': desc, 'start': start, 'stop': stop, 'channel': channel, 'type': typ, 'year': year}
 
 def _pick_best_from_list(lst, want_title=None, want_start=None):
     want = (want_title or '').strip().lower()
@@ -722,6 +723,31 @@ def _write_recording_meta_json(filepath, channel_name, program_name, meta, epg_d
         if os.path.exists(meta_path):
             return  # don't clobber an existing sidecar (e.g. a manual fix)
 
+        if not meta:
+            # No EPG match we trust: carry the CLI's own sidecar (written from
+            # the client's request) over to the remuxed file instead.
+            upstream = _read_upstream_sidecar(filepath)
+            if not upstream:
+                return
+            sidecar = {k: upstream.get(k) or "" for k in
+                       ("channel_name", "programme_name", "start_time", "end_time", "logo")}
+            # Our cleaned names over the CLI's raw ones ("US: …", "… ᴸᶦᵛᵉ").
+            if channel_name and channel_name != "Unknown":
+                sidecar["channel_name"] = channel_name
+            if program_name and program_name != "Unknown":
+                sidecar["programme_name"] = program_name
+            if upstream.get("playlistName") or provider_name:
+                sidecar["playlistName"] = upstream.get("playlistName") or provider_name
+            sidecar["description"] = (description if isinstance(description, str) and description
+                                      else upstream.get("description") or "")
+            os.makedirs(meta_dir, exist_ok=True)
+            tmp_path = meta_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(sidecar, f, ensure_ascii=False)
+            os.replace(tmp_path, meta_path)
+            logger.info("Wrote recording .meta.json from CLI sidecar", meta_path)
+            return
+
         chan_key = (meta or {}).get('channel') or ""
         channels = (epg_data or {}).get('channels') or {}
         ch_meta = channels.get(chan_key) or {}
@@ -752,6 +778,132 @@ def _write_recording_meta_json(filepath, channel_name, program_name, meta, epg_d
         logger.info("Wrote recording .meta.json", meta_path)
     except Exception as e:
         logger.warning("Failed to write recording .meta.json", f"{filepath}: {e}")
+
+
+RECORDINGS_DIR = os.environ.get('RECORDINGS_DIR', '/root/SnappierServer/Recordings')
+
+
+def _read_recording_sidecar(file_ref):
+    """Return the metaData/<file>.meta.json sidecar for a recording, or None.
+
+    Comskip runs after the recording's sidecar has been written, and since CLI
+    2.0.7 ffmpeg reads from a local relay so there is no provider stream_id to
+    look the programme up by. The sidecar is the same recording's own record.
+    The remuxed .mkv's sidecar wins; the pre-remux .ts one is the fallback.
+    """
+    if not file_ref:
+        return None
+    rec_dir = os.path.dirname(file_ref) or RECORDINGS_DIR
+    base = os.path.basename(file_ref)
+    names = [base]
+    if base.endswith('.mkv'):
+        names.append(base[:-4] + '.ts')
+    for name in names:
+        path = os.path.join(rec_dir, 'metaData', name + '.meta.json')
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get('description'), str) and data['description'].strip():
+            return data
+    return None
+
+
+def _read_upstream_sidecar(file_ref):
+    """The CLI's own sidecar for a recording, written from the client's request
+    at download start: metaData/<stem>.ts.meta.json. Unlike ours (.mkv), it
+    holds the provider's exact channel name and the programme's real times."""
+    if not file_ref:
+        return None
+    rec_dir = os.path.dirname(file_ref) or RECORDINGS_DIR
+    stem = re.sub(r'\.(ts|mkv|mp4|m4v)$', '', os.path.basename(file_ref), flags=re.IGNORECASE)
+    try:
+        with open(os.path.join(rec_dir, 'metaData', stem + '.ts.meta.json'), encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+_REC_NAME_RE = re.compile(
+    r'^(?P<chan>[^/]+?)--.*?--(?P<start>\d{8}T\d{6}[+-]\d{4})'
+    r'(?:--(?P<end>\d{8}T\d{6}[+-]\d{4}))?--[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}'
+)
+
+
+def _recording_window(file_ref):
+    """(channel_segment, start_epoch, end_epoch) for Channel--Program--START--END--UUID.
+
+    The CLI names live/scheduled recordings and (since well before 2.0.7)
+    catch-ups this way, with START/END the programme's own times, offset
+    included. Old-style catch-ups (--Program--DOWNLOAD_TS--UUID) have no
+    channel and a download time instead, so they return (None, None, None).
+    """
+    m = _REC_NAME_RE.match(os.path.basename(file_ref or ''))
+    if not m:
+        return None, None, None
+    return m.group('chan'), _normalize_start(m.group('start')), _normalize_start(m.group('end'))
+
+
+def _overlaps_window(ev_start, ev_stop, w_start, w_end):
+    """False only when the programme provably airs outside [w_start, w_end)."""
+    if ev_start is None or w_start is None:
+        return True
+    if w_end is not None and ev_start >= w_end:
+        return False
+    if ev_stop is not None and ev_stop <= w_start:
+        return False
+    return True
+
+
+def _title_key(value):
+    return re.sub(r'[^a-z0-9]', '', _str(value).lower())
+
+
+async def _resolve_channel_by_name(names, title, w_start, w_end):
+    """Identify the provider stream from the recording's channel name.
+
+    Returns (provider_domain, stream_id, epg_channel_id) or None. A name that
+    several EPG channels share (e.g. a US and a CA feed) is only accepted when
+    exactly one of them airs *title* inside the recording window. When several
+    providers carry that one EPG channel, provider_domain and stream_id are
+    None: the channel is known, which provider recorded it is not.
+    """
+    if not _xtream_cache or not hasattr(_xtream_cache, 'lookup_by_name'):
+        return None
+    for name in names:
+        if not name:
+            continue
+        hits = [h for h in await asyncio.to_thread(_xtream_cache.lookup_by_name, name) if h[2]]
+        by_epg = {}
+        for h in hits:
+            by_epg.setdefault(h[2].lower(), []).append(h)
+
+        def pick(epg_hits):
+            if len({d for d, _, _ in epg_hits}) > 1:
+                return None, None, epg_hits[0][2]
+            return epg_hits[0]
+
+        if len(by_epg) == 1:
+            return pick(next(iter(by_epg.values())))
+        if not by_epg:
+            continue
+        _, index = await _ensure_epg_index()
+        by_channel = (index or {}).get('by_channel', {})
+        want = _title_key(title)
+        survivors = [
+            epg_hits for epg_id, epg_hits in by_epg.items()
+            if want and any(
+                _title_key(ev.get('title')) == want
+                and _overlaps_window(_normalize_start(ev.get('start')), _normalize_start(ev.get('stop')), w_start, w_end)
+                for ev in by_channel.get(epg_id, [])
+            )
+        ]
+        if len(survivors) == 1:
+            return pick(survivors[0])
+        logger.debug("Channel name ambiguous", f"name={name}, epg_ids={sorted(by_epg)}, airing_title={len(survivors)}")
+    return None
 
 
 async def cache_find_program(channel=None, title=None, start_ts=None, prefer_past=False):
@@ -1223,6 +1375,30 @@ async def notify(request: Request):
             logger.debug("Xtream channel resolved",
                          f"provider={provider_domain}, stream_id={stream_id}, epg_channel={epg_channel_id}, provider_name={provider_channel_name}, source={provider_source_name}, tz={provider_tz}")
 
+    # Since CLI 2.0.7 ffmpeg reads from a local relay, so the payload never
+    # carries provider_domain/stream_id. Identify the stream by the channel
+    # name the recording was made under instead, and keep its own air window
+    # (from the filename) as the check on whatever the lookups below return.
+    rec_file = (payload or {}).get('file')
+    rec_chan, rec_start, rec_end = _recording_window(rec_file)
+    if not epg_channel_id and _xtream_cache and rec_start is not None:
+        upstream = await asyncio.to_thread(_read_upstream_sidecar, rec_file) or {}
+        hit = await _resolve_channel_by_name(
+            [_str(upstream.get('channel_name')), rec_chan], title, rec_start, rec_end)
+        if hit:
+            provider_domain, stream_id, epg_channel_id = hit
+            if provider_domain:
+                raw_name = await asyncio.to_thread(_xtream_cache.lookup_name, provider_domain, stream_id)
+                if raw_name:
+                    provider_channel_name = re.sub(r'^[A-Z]{2,3}\s*:\s*', '', raw_name).strip() or raw_name
+                provider_source_name = await asyncio.to_thread(_xtream_cache.lookup_provider_name, provider_domain)
+                provider_tz = await asyncio.to_thread(_xtream_cache.lookup_timezone, provider_domain)
+            logger.info("Channel resolved by name",
+                        f"channel={rec_chan}, provider={provider_source_name}, stream_id={stream_id}, epg_channel={epg_channel_id}")
+    if not start and rec_start is not None:
+        # (astimezone, not timezone.utc: notify() rebinds `timezone` locally below)
+        start = datetime.fromtimestamp(rec_start).astimezone().isoformat()
+
     # Comskip events carry no channel/start of their own, only the originating
     # job's stream meta. Match them the same channel-scoped way or not at all —
     # a title-only lookup lands on whichever channel happens to air that title.
@@ -1248,6 +1424,29 @@ async def notify(request: Request):
             used_api = used_api or bool(alt_meta)
     if not meta and not is_comskip:
         meta = await cache_find_program(channel_hint or channel_clean, title, start)
+
+    # Whatever matched must air inside the recording's own window: a title-only
+    # or API match can otherwise land on another channel's or day's airing.
+    if meta and rec_start is not None:
+        m_start = _normalize_start(meta.get('start'))
+        m_stop = _normalize_start(meta.get('stop'))
+        if not _overlaps_window(m_start, m_stop, rec_start, rec_end):
+            logger.warning("EPG match outside recording window, dropped",
+                           f"action={action}, matched={meta.get('channel')}@{meta.get('start')}, file={rec_file}")
+            meta = None
+            used_api = False
+
+    # Comskip runs after the recording's sidecar is written; with no
+    # channel-scoped match, that sidecar is the same recording's own record.
+    if not meta and is_comskip:
+        sidecar = await asyncio.to_thread(_read_recording_sidecar, rec_file)
+        if sidecar:
+            meta = {
+                'title': sidecar.get('programme_name') or None,
+                'channelName': sidecar.get('channel_name') or None,
+                'desc': sidecar['description'],
+            }
+            logger.debug("Comskip metadata from sidecar", rec_file)
 
     # Debug: log EPG metadata found for catch-ups
     if is_catchup and meta:
@@ -1396,7 +1595,7 @@ async def notify(request: Request):
     # other path that ever writes them a .meta.json — see
     # _write_recording_meta_json for why. Catch-up/movie/series recordings
     # already get theirs elsewhere (metadata_fixer.py / the VOD catalog).
-    if action == "recording_completed" and filepath and meta:
+    if action == "recording_completed" and filepath:
         _epg_data, _ = await _ensure_epg_index()
         await asyncio.to_thread(
             _write_recording_meta_json, filepath, channel_name, program_name,
@@ -1521,7 +1720,10 @@ async def notify(request: Request):
         header_bits = []
         if kind: header_bits.append(kind)
         if year: header_bits.append(f"({year})")
-        lines.append("\n📝 " + " ".join(header_bits) if header_bits else "\n📝")
+        if header_bits:
+            lines.append("\n📝 " + " ".join(header_bits))
+        elif desc:
+            lines.append("\n📝")
 
         if desc:
             lines.append(desc)
