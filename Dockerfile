@@ -294,7 +294,6 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Default environment variables (TZ intentionally unset — set via .env)
 ENV PORT=8000 \
     NOTIFICATION_HTTP_PORT=9080 \
-    NOTIFICATION_SSE_PATH=/events \
     NOTIFY_TITLE_PREFIX="Snappier" \
     SNAPPY_API_BASE="http://127.0.0.1:8000" \
     SNAPPY_API_TIMEOUT=5 \

@@ -100,6 +100,20 @@ jobs:
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
             ${{ steps.clitags.outputs.tags }}
 
+      # Stable and beta each write their own cache and read both. The address
+      # must be lowercase.
+      - name: Build cache location
+        id: cache
+        run: |
+          base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "${{ steps.beta.outputs.is_beta }}" == "true" ]]; then
+            echo "own=$base:buildcache-beta" >> "$GITHUB_OUTPUT"
+            echo "other=$base:buildcache" >> "$GITHUB_OUTPUT"
+          else
+            echo "own=$base:buildcache" >> "$GITHUB_OUTPUT"
+            echo "other=$base:buildcache-beta" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build & push (linux/amd64, linux/arm64)
         uses: docker/build-push-action@v6
         with:
@@ -114,5 +128,10 @@ jobs:
           # FFmpeg is pinned by FFMPEG_VERSION in the Dockerfile, so its layer
           # is reused from cache until the pin changes. Only bust it
           # (FFMPEG_REFRESH=<new token>) when building with FFMPEG_VERSION=latest.
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Kept in the registry: GitHub's own cache is separate for every tag,
+          # so each new version compiled FFmpeg and Comskip again (2-3.5 hours).
+          cache-from: |
+            type=registry,ref=${{ steps.cache.outputs.own }}
+            type=registry,ref=${{ steps.cache.outputs.other }}
+            type=gha
+          cache-to: type=registry,ref=${{ steps.cache.outputs.own }},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true

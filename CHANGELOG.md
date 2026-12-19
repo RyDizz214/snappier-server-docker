@@ -27,6 +27,36 @@ in how CLI 2.0.7 downloads (see Fixed).
   configuration, and `config.json` is not modified on upgrade.
 - FFmpeg stays at **9.0.1**, on Ubuntu 26.04 LTS.
 
+### Fixed (second rebuild of 2026-12-19)
+
+- **Crashed helper scripts are restarted.** The webhook, log monitor, metadata
+  fixer and health watcher stayed away until the next container start.
+- **The log monitor continues where it stopped.** Events the CLI logs while the
+  container shuts down are sent after the restart, and none is sent twice. This
+  also holds when the CLI rotates its log at start.
+- **Reminders survive an update.** They were stored outside the mounted folders
+  and are now kept beside `schedules.json`.
+- **No guessed channels.** When a recording's channel cannot be identified, its
+  channel name and logo are only filled in if a single channel airs the
+  programme. Before, any channel showing the same title at that time could be
+  picked, and major networks were preferred.
+- **Less memory.** The scripts keep the guide compressed: about 200 MB instead
+  of 1.2 GB for each of the three processes with a guide of 1.1 million
+  programmes.
+- Helper logs in `/logs` are capped at 20 MB each.
+
+### Changed (second rebuild of 2026-12-19)
+
+- `scripts/netns-watchdog.sh` replaces `scripts/gluetun_watcher.sh`. It also
+  handles a gluetun that restarts without being recreated, and it never touches
+  gluetun itself.
+- Removed unused files (`log_rotate.sh`, `schedule_watcher.py`,
+  `enhanced-node-notifier.js`) and settings without effect
+  (`LOG_ROTATE_ENABLED`, `RECORDING_NOTIFY_URL`, `NOTIFICATION_SSE_PATH`,
+  `GRACEFUL_SHUTDOWN_TIMEOUT`).
+- The build cache is kept in the registry, so a new version no longer compiles
+  FFmpeg and Comskip from scratch.
+
 ### Fixed (image rebuilt 2026-12-17)
 
 - **Notifications and recording metadata matched the wrong airing.** CLI

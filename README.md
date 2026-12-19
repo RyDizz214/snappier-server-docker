@@ -152,6 +152,10 @@ ProtonVPN, PIA, Surfshark, AirVPN, and more).
    docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d
    ```
 
+When gluetun is restarted or updated, Snappier keeps the old, dead network until
+it is restarted too. `scripts/netns-watchdog.sh snappier-gluetun`, run on the
+host as root (for example from a systemd service), does that for you.
+
 Snappier Server 2.0.2 also has its own VPN/proxy setting (dashboard:
 Settings → IPTV Provider → *Send provider traffic through a VPN or proxy*). It
 is off by default. Use either that or the gluetun overlay above, not both —

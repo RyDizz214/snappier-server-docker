@@ -30,7 +30,6 @@ SCHEDULES="${SCHEDULES:-/root/SnappierServer/Recordings/schedules.json}"
 # Notify (FastAPI webhook)
 NOTIFICATION_HTTP_PORT="${NOTIFICATION_HTTP_PORT:-9080}"
 NOTIFICATION_BIND="${NOTIFICATION_BIND:-0.0.0.0}"
-NOTIFICATION_SSE_PATH="${NOTIFICATION_SSE_PATH:-/events}"
 
 # Health monitor helpers
 HEALTH_INTERVAL_SEC="${HEALTH_INTERVAL_SEC:-30}"
@@ -245,6 +244,30 @@ build_args () {
   ARGS+=( --recordings "${RECORDINGS_DIR}" --movies "${MOVIES_DIR}" --series "${SERIES_DIR}" )
 }
 
+# The helper logs live as long as the container, which can be months
+trim_logs () {
+  local f
+  while sleep 3600; do
+    for f in "${LOG_ROOT}"/*.log; do
+      if [[ -f "$f" && $(wc -c <"$f") -gt 20000000 ]]; then
+        tail -c 5000000 "$f" >"$f.tmp" && cat "$f.tmp" >"$f"
+        rm -f "$f.tmp"
+      fi
+    done
+  done
+}
+
+# The CLI keeps reminders outside the mounted folders, so replacing the
+# container (every update) lost them. Keep them beside schedules.json.
+keep_reminders () {
+  local file=/root/SnappierServer/reminders.json kept="${RECORDINGS_DIR}/reminders.json"
+  if [[ -f "$file" && ! -L "$file" ]]; then
+    mv "$file" "$kept" || return 0   # somebody mounts it already
+  fi
+  [[ -e "$kept" ]] || : >"$kept"
+  ln -sfn "$kept" "$file"
+}
+
 # -----------------------------
 # Boot sequence
 # -----------------------------
@@ -253,6 +276,9 @@ start_notify
 
 # 2) Bring up the rest
 start_helpers
+
+trim_logs &
+keep_reminders || log "WARN: reminders will not survive an update"
 
 # 3) Locate binary
 SNAPPIER_BIN="/opt/SnappierServer/snappier-server-cli"
