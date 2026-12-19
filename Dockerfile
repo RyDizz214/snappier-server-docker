@@ -262,7 +262,7 @@ RUN set -eux; \
 
 # Notification webhook + helper scripts
 COPY notify/enhanced_webhook.py notify/tmdb_helper.py /opt/notify/
-COPY scripts/health_watcher.py scripts/log_monitor.sh scripts/metadata_fixer.py scripts/timestamp_helpers.py scripts/xtream_cache.py /opt/scripts/
+COPY scripts/guide_cache.py scripts/health_watcher.py scripts/log_monitor.sh scripts/metadata_fixer.py scripts/timestamp_helpers.py scripts/xtream_cache.py /opt/scripts/
 RUN chmod +x /opt/scripts/*.sh 2>/dev/null || true
 
 # FFmpeg wrapper (becomes /usr/local/bin/ffmpeg, calls ffmpeg.real under the hood)

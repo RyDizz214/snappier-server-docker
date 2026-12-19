@@ -136,22 +136,105 @@ class Delivery(Quiet):
         self.assertIn("WRONG DAY", self.sent[1][1])
 
 
+def prog(channel, title, start="20261219060000 +0000", stop="20261219070000 +0000", **kw):
+    return {"channel": channel, "start": start, "stop": stop, "title": title, "desc": f"{title} on {channel}", "priority": 1, **kw}
+
+
+CHANNELS = {"one.us": {"id": "one.us", "displayName": "Channel One", "icon": "http://logo/one"},
+            "two.us": {"id": "two.us", "displayName": "Channel Two", "icon": "http://logo/two"}}
+
+
 class Guide(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.patch(webhook, "_guide", None)
+        self.patch(webhook, "_guide_mtime", None)
+        self.file = tempfile.NamedTemporaryFile("wb", suffix=".json")
+        self.addCleanup(self.file.close)
+        self.patch(webhook, "EPG_CACHE", self.file.name)
+        self.clock = 0
+
+    def write(self, programmes, cut=None):
+        """The CLI's own layout: one programme per line."""
+        body = ('{\n  "cacheVersion": 2,\n  "channels": ' + json.dumps(CHANNELS) + ',\n  "xtreamUrls": {},\n  "programmes": [\n'
+                + ",\n".join("    " + json.dumps(p, ensure_ascii=False) for p in programmes) + "\n  ]\n}\n").encode()
+        self.put(body[:cut])
+
+    def put(self, body):
+        self.clock += 1
+        self.file.seek(0); self.file.truncate(); self.file.write(body); self.file.flush()
+        os.utime(self.file.name, (self.clock, self.clock))
+
+    def load(self):
+        return asyncio.run(webhook._load_guide())
+
+    def find(self, *a):
+        return asyncio.run(webhook.cache_find_program(*a))
+
+    def test_reads_both_layouts_the_same(self):
+        ps = [prog("One.us", "A"), prog("two.us", "Straße ᴺᵉʷ"), prog("One.us", "B", desc="back again")]
+        self.write(ps)
+        a = self.load()
+        self.put(json.dumps({"channels": CHANNELS, "programmes": ps}).encode())
+        b = self.load()
+        self.assertIsNot(a, b)
+        for g in (a, b):
+            self.assertEqual((g.count, g.channels), (3, CHANNELS))
+            self.assertEqual(g.channel("ONE.us"), [ps[0], ps[2]])
+            self.assertEqual(g.titled("straße"), [ps[1]])
+            self.assertEqual((g.channel("no"), g.channel(None), g.titled("")), ([], [], []))
+
     def test_half_written_guide_keeps_the_good_one(self):
-        for k in ("_epg_cache_data", "_epg_cache_mtime", "_epg_index"):
-            self.patch(webhook, k, None)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            self.patch(webhook, "EPG_CACHE", f.name)
-            good = {"programmes": [{"title": "A", "channel": "x", "start": "20261219060000 +0000"}]}
-            f.write(json.dumps(good)); f.flush(); os.utime(f.name, (1, 1))
-            load = lambda: asyncio.run(webhook._ensure_epg_index())
-            self.assertEqual(load()[0], good)
-            f.truncate(20); os.utime(f.name, (2, 2))
-            data, index = load()
-            self.assertEqual(data, good)
-            self.assertIn("x", index["by_channel"])
-            f.seek(0); f.truncate(); f.write(json.dumps({"programmes": []})); f.flush(); os.utime(f.name, (3, 3))
-            self.assertEqual(load()[0], {"programmes": []})
+        self.write([prog("one.us", "A")])
+        good = self.load()
+        for cut in (20, -4, -40, -150):
+            self.write([prog("one.us", "B"), prog("two.us", "C")], cut=cut)
+            self.assertIs(self.load(), good, cut)
+            self.assertIs(metadata_guide(self.file.name, good), good, cut)
+        # Cut inside a programme whose text happens to end with a brace.
+        self.put(b'{\n  "channels": {},\n  "programmes": [\n    {"channel":"x","title":"{a}')
+        self.assertIs(self.load(), good)
+        self.write([])
+        self.assertEqual(self.load().count, 0)
+
+    def test_backup_lookup_needs_the_title(self):
+        self.write([prog("one.us", "Other Show"), prog("two.us", "Show"), prog("two.us", "The Show Goes On")])
+        self.load()
+        start = "20261219060000 +0000"
+        self.assertEqual(self.find("Channel Two", "SHOW!", start)["channelName"], "Channel Two")
+        self.assertIsNone(self.find("Channel One", "Missing", start))
+        self.assertIsNone(self.find(None, None, start))
+        self.assertIsNone(self.find("Channel One", "Show", "20261219100000 +0000"))
+
+    def test_backup_lookup_never_names_another_channel(self):
+        self.write([prog("one.us", "Show"), prog("two.us", "Show"), prog("two.us", "Solo")])
+        self.load()
+        start = "20261219060000 +0000"
+        m = self.find("Channel Nine", "Show", start)
+        self.assertTrue(m["desc"])
+        self.assertFalse({"channel", "channelName", "channelClean"} & set(m))
+        self.assertNotIn("channel", self.find(None, "Show", start))
+        self.assertEqual(self.find(None, "Solo", start)["channelName"], "Channel Two")
+
+    def test_catchup_found_by_title_alone_gets_no_guessed_channel(self):
+        self.write([prog("one.us", "Show"), prog("two.us", "Show"), prog("two.us", "Solo")])
+        with mock.patch.object(metadata_fixer, "EPG_CACHE_PATH", self.file.name), mock.patch.object(metadata_fixer, "_guide", None):
+            find = lambda *a, **k: metadata_fixer.epg_lookup_channel(*a, meta_start="20261219060000 +0000", **k)
+            self.assertEqual(find("Show"), (None, None, "Show on one.us"))
+            self.assertEqual(find("Solo")[:2], ("Channel Two", "http://logo/two"))
+            self.assertEqual(find("Show", epg_channel_id="two.us")[:2], ("Channel Two", "http://logo/two"))
+
+    def test_backup_lookup_prefers_the_channel_then_the_time(self):
+        late = dict(start="20261219080000 +0000", stop="20261219090000 +0000")
+        self.write([prog("one.us", "Show"), prog("two.us", "Show", **late), prog("two.us", "Show", desc="mine")])
+        self.load()
+        self.assertEqual(self.find("Channel Two", "Show", "20261219060000 +0000")["desc"], "mine")
+
+
+def metadata_guide(path, current):
+    with mock.patch.object(metadata_fixer, "EPG_CACHE_PATH", path), mock.patch.object(metadata_fixer, "_guide", current), \
+            mock.patch.object(metadata_fixer, "_guide_mtime", 0):
+        return metadata_fixer._load_guide()
 
 
 class Sidecars(Quiet):

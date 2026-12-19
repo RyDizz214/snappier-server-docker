@@ -5,7 +5,6 @@ from datetime import datetime, timezone, timedelta
 from collections import OrderedDict, deque
 import httpx
 import asyncio
-import aiofiles
 
 def _str(val):
     """Safely extract a string from EPG fields that may be a plain string or
@@ -112,6 +111,7 @@ TITLE_PREFIX = os.environ.get('NOTIFY_TITLE_PREFIX','🎬 Snappier')
 
 # Xtream channel cache for stream_id → epg_channel_id resolution
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
+import guide_cache
 try:
     import xtream_cache as _xtream_cache
 except ImportError:
@@ -123,7 +123,6 @@ SNAPPY_API_KEY     = os.environ.get('SNAPPIER_API_TOKEN', os.environ.get('SNAPPY
 SNAPPY_API_TIMEOUT = float(os.environ.get('SNAPPY_API_TIMEOUT','5'))
 
 # Cache limits
-EPG_INDEX_MAX_SIZE = int(os.environ.get('EPG_INDEX_MAX_SIZE', '50000'))
 HTTPS_CACHE_MAX_SIZE = int(os.environ.get('HTTPS_CACHE_MAX_SIZE', '1000'))
 
 # Bounded LRU cache implementation
@@ -150,11 +149,11 @@ class BoundedDict(OrderedDict):
             del self[oldest]
 
 _https_support = BoundedDict(HTTPS_CACHE_MAX_SIZE)
-_epg_cache_data = None
-_epg_cache_mtime = None
-_epg_index = None
+_guide = None          # guide_cache.Guide
+_guide_mtime = None
+_guide_lock = asyncio.Lock()
 _epg_channel_display = {}
-_cache_stats = {'epg_hits': 0, 'epg_misses': 0, 'https_probes': 0, 'memory_warnings': 0}
+_cache_stats = {'epg_hits': 0, 'epg_misses': 0, 'https_probes': 0}
 
 _OFFSET_PATTERN = re.compile(r'^[+-]\d{4}$')
 
@@ -257,110 +256,47 @@ def _normalize_start(raw):
     except Exception:
         return None
 
-async def _load_epg_cache():
-    global _epg_cache_data, _epg_cache_mtime, _epg_index, _epg_channel_display
-    path = EPG_CACHE
+def _mtime(path):
     try:
-        mtime = os.path.getmtime(path)
+        return os.path.getmtime(path)
     except OSError:
-        mtime = None
+        return None
 
-    if _epg_cache_data is None or mtime != _epg_cache_mtime:
-        data = await load_json(path)
+
+async def _load_guide():
+    """The current guide, or None when there has never been a readable one."""
+    global _guide, _guide_mtime, _epg_channel_display
+    async with _guide_lock:   # events arriving together must not each read it
         # The CLI rewrites this file in place, so for a few seconds after each
         # refresh it holds half a guide. Keep the one we have and look again on
         # the next call; with none yet, give the writer a moment.
-        for _ in range(2):
-            if data or _epg_cache_data or mtime is None:
-                break
-            await asyncio.sleep(3)
-            mtime = os.path.getmtime(path) if os.path.exists(path) else None
-            data = await load_json(path)
-        if not data and _epg_cache_data:
-            logger.warning("EPG cache unreadable, keeping the previous one", path)
-            return _epg_cache_data
-        _epg_cache_data = data or {}
-        _epg_cache_mtime = mtime
-        _epg_index = None
-        _epg_channel_display = {}
-
-    return _epg_cache_data
-
-async def _ensure_epg_index():
-    global _epg_index, _epg_channel_display, _cache_stats
-    data = await _load_epg_cache()
-    if _epg_index is not None:
-        _cache_stats['epg_hits'] += 1
-        return data, _epg_index
-
-    _cache_stats['epg_misses'] += 1
-    programmes = data.get('programmes') or []
-    by_start = {}
-    by_title = {}
-    by_channel = {}  # channel_id (lowercase) -> list of programmes
-    total_entries = 0
-
-    for ev in programmes:
-        start_key = _normalize_start(ev.get('start'))
-        if start_key is not None:
-            by_start.setdefault(start_key, []).append(ev)
-            total_entries += 1
-        title = _str(ev.get('title')).strip().lower()
-        if title:
-            bucket = by_title.setdefault(title, [])
-            if len(bucket) < 50:
-                bucket.append(ev)
-                total_entries += 1
-        chan = (ev.get('channel') or '').lower()
-        if chan:
-            by_channel.setdefault(chan, []).append(ev)
-
-    # Enforce size limits by keeping most recent/relevant entries
-    if total_entries > EPG_INDEX_MAX_SIZE:
-        _cache_stats['memory_warnings'] += 1
-        # Keep only recent timestamps in by_start
-        if len(by_start) > EPG_INDEX_MAX_SIZE // 2:
-            sorted_keys = sorted(by_start.keys(), reverse=True)[:EPG_INDEX_MAX_SIZE // 2]
-            by_start = {k: by_start[k] for k in sorted_keys}
-
-        # Keep most populated titles in by_title
-        if len(by_title) > EPG_INDEX_MAX_SIZE // 2:
-            sorted_titles = sorted(by_title.items(), key=lambda x: len(x[1]), reverse=True)[:EPG_INDEX_MAX_SIZE // 2]
-            by_title = dict(sorted_titles)
-
-    display = {}
-    channels = data.get('channels') or {}
-    for key, meta in channels.items():
-        if not isinstance(meta, dict):
-            continue
-        chan_id = meta.get('id') or key
-        disp = meta.get('displayName') or meta.get('name')
-        if not disp:
-            continue
-        for variant in (key, chan_id, clean_channel_name(chan_id), clean_channel_name(disp)):
-            if variant:
-                display.setdefault(variant, disp)
-
-    _epg_channel_display = display
-    _epg_index = {'by_start': by_start, 'by_title': by_title, 'by_channel': by_channel}
-    return data, _epg_index
-
-async def load_json(path, timeout_sec=5):
-    """Load JSON from file asynchronously"""
-    try:
-        async with aiofiles.open(path, 'r', encoding='utf-8') as f:
-            content = await f.read()
-            result = await asyncio.to_thread(json.loads, content)
-        return result
-    except FileNotFoundError:
-        logger.debug(f"File not found: {path}")
-        return None
-    except json.JSONDecodeError as e:
-        logger.warning(f"Invalid JSON in {path}", str(e))
-        return None
-    except Exception as e:
-        logger.error(f"Failed to load {path}", str(e))
-        return None
+        for attempt in range(3):
+            mtime = _mtime(EPG_CACHE)
+            if mtime is None or (_guide and mtime == _guide_mtime):
+                _cache_stats['epg_hits'] += 1
+                return _guide
+            _cache_stats['epg_misses'] += 1
+            try:
+                guide = await asyncio.to_thread(guide_cache.load, EPG_CACHE)
+            except (OSError, ValueError) as e:
+                logger.warning("EPG cache unreadable", f"{type(e).__name__}: {e}")
+                if _guide or attempt == 2:
+                    return _guide
+                await asyncio.sleep(3)
+                continue
+            display = {}
+            for key, meta in guide.channels.items():
+                if not isinstance(meta, dict):
+                    continue
+                chan_id = meta.get('id') or key
+                disp = meta.get('displayName') or meta.get('name')
+                if not disp:
+                    continue
+                for variant in (key, chan_id, clean_channel_name(chan_id), clean_channel_name(disp)):
+                    if variant:
+                        display.setdefault(variant, disp)
+            _guide, _guide_mtime, _epg_channel_display = guide, mtime, display
+            return _guide
 
 def _host_from_url(url: str):
     try:
@@ -522,8 +458,8 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
     if not epg_channel_id:
         return None
 
-    data, index = await _ensure_epg_index()
-    if not data:
+    guide = await _load_guide()
+    if not guide:
         return None
 
     air_digits = _parse_airtime_digits(airtime)
@@ -532,11 +468,9 @@ async def cache_find_catchup(title, airtime=None, download_ts=None, epg_channel_
     if not air_digits and dl_epoch is None:
         return None
 
-    by_channel = index.get('by_channel', {})
-
     # Deterministic match: only programmes for the resolved channel. No title
     # fuzzy-matching, no cross-channel fallback.
-    candidates = by_channel.get(epg_channel_id.lower(), [])
+    candidates = await asyncio.to_thread(guide.channel, epg_channel_id)
     candidate_sets = [candidates] if candidates else []
 
     best = None
@@ -669,7 +603,7 @@ def _format_meta_timestamp(raw):
     return dt.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S") + " +0000"
 
 
-def _write_recording_meta_json(filepath, channel_name, program_name, meta, epg_data, description, provider_name):
+def _write_recording_meta_json(filepath, channel_name, program_name, meta, channels, description, provider_name):
     """Write a .meta.json sidecar for a completed scheduled/live recording.
 
     metadata_fixer.py only ever enriches catch-up-style recordings
@@ -713,8 +647,7 @@ def _write_recording_meta_json(filepath, channel_name, program_name, meta, epg_d
             return
 
         chan_key = (meta or {}).get('channel') or ""
-        channels = (epg_data or {}).get('channels') or {}
-        ch_meta = channels.get(chan_key) or {}
+        ch_meta = (channels or {}).get(chan_key) or {}
         logo = ch_meta.get('icon') or ""
         if isinstance(logo, list):
             logo = logo[0] if logo else ""
@@ -855,15 +788,15 @@ async def _resolve_channel_by_name(names, title, w_start, w_end, playlist=None):
             return pick(next(iter(by_epg.values())))
         if not by_epg:
             continue
-        _, index = await _ensure_epg_index()
-        by_channel = (index or {}).get('by_channel', {})
+        guide = await _load_guide()
+        airings = await asyncio.to_thread(lambda: {e: guide.channel(e) for e in by_epg}) if guide else {}
         want = _title_key(title)
         survivors = [
             epg_hits for epg_id, epg_hits in by_epg.items()
             if want and any(
                 _title_key(ev.get('title')) == want
                 and _overlaps_window(_normalize_start(ev.get('start')), _normalize_start(ev.get('stop')), w_start, w_end)
-                for ev in by_channel.get(epg_id, [])
+                for ev in airings.get(epg_id, [])
             )
         ]
         if len(survivors) == 1:
@@ -877,230 +810,53 @@ async def _resolve_channel_by_name(names, title, w_start, w_end, playlist=None):
     return None
 
 
-async def cache_find_program(channel=None, title=None, start_ts=None, prefer_past=False):
-    data, index = await _ensure_epg_index()
-    if not data:
+SAME_AIRING_SEC = 120
+
+
+async def cache_find_program(channel=None, title=None, start_ts=None):
+    """Backup lookup for a recording whose channel ID is unknown.
+
+    The title must be the programme's own title, and without a matching channel it must also start
+    at the same minute: anything looser picks whatever else is on at that hour. The result names a
+    channel only when that is certain (the one asked for, or the only one airing it), so a
+    recording never takes over another channel's name and logo.
+    """
+    guide = await _load_guide()
+    if not guide or not guide_cache.title_key(title):
         return None
 
-    start_key = _normalize_start(start_ts)
-    # Normalize title by removing punctuation for better matching
-    title_key = (title or '').strip().lower()
-    title_key_norm = re.sub(r'[^\w\s]', '', title_key).strip()  # Remove punctuation
-    channel_clean = clean_channel_name(channel)
-
-    candidates = []
-    seen = set()
-
-    # For catch-ups, prioritize title search over timestamp search
-    # since catch-ups can be requested hours after the original airing
-    if prefer_past and title_key_norm:
-        # Search all programs and match with normalized title comparison
-        # (can't rely on index since payload may not have punctuation like "gutfeld" vs "gutfeld!")
-        for ev in data.get('programmes', []):
-            ev_title = _str(ev.get('title')).strip().lower()
-            ev_title_norm = re.sub(r'[^\w\s]', '', ev_title).strip()
-
-            # Match if normalized titles are equal or very similar
-            if ev_title_norm == title_key_norm or title_key_norm in ev_title_norm:
-                marker = id(ev)
-                if marker in seen:
-                    continue
-                candidates.append(ev)
-                seen.add(marker)
-                # Limit to 100 candidates for performance
-                if len(candidates) >= 100:
-                    break
-    elif start_key is not None:
-        # For live recordings, search by timestamp with narrow window
-        for delta in (0, -60, 60, -120, 120):
-            bucket = index['by_start'].get(start_key + delta)
-            if not bucket:
-                continue
-            for ev in bucket:
-                marker = id(ev)
-                if marker in seen:
-                    continue
-                candidates.append(ev)
-                seen.add(marker)
-
-    if title_key and not prefer_past:
-        # Search by exact lowercase title
-        for ev in index['by_title'].get(title_key, []):
-            marker = id(ev)
-            if marker in seen:
-                continue
-            candidates.append(ev)
-            seen.add(marker)
-
-        # Also search by normalized title (without punctuation)
-        if title_key_norm and title_key_norm != title_key:
-            for ev in index['by_title'].get(title_key_norm, []):
-                marker = id(ev)
-                if marker in seen:
-                    continue
-                candidates.append(ev)
-                seen.add(marker)
-
-    if not candidates and title_key:
-        for ev in data.get('programmes', []):
-            ev_title = _str(ev.get('title')).strip().lower()
-            ev_title_norm = re.sub(r'[^\w\s]', '', ev_title).strip()
-            if ev_title == title_key or ev_title_norm == title_key_norm:
-                candidates.append(ev)
-                if len(candidates) >= 10:  # Limit fallback search
-                    break
-
-    if not candidates and channel_clean:
-        for ev in data.get('programmes', []):
-            ev_chan_clean = clean_channel_name(ev.get('channel'))
-            if ev_chan_clean and ev_chan_clean.lower() == channel_clean.lower():
-                candidates.append(ev)
-                break
-
-    best = None
-    best_score = -1
-    debug_scores = []
-    for ev in candidates:
-        score = 0
-        score_breakdown = {}
-        ev_title = _str(ev.get('title')).strip().lower()
-        ev_title_norm = re.sub(r'[^\w\s]', '', ev_title).strip()  # Normalize for comparison
-        if title_key and ev_title:
-            # Compare normalized titles (without punctuation)
-            if ev_title_norm == title_key_norm:
-                score += 6
-                score_breakdown['title_exact'] = 6
-            elif title_key_norm in ev_title_norm or ev_title_norm in title_key_norm:
-                score += 4
-                score_breakdown['title_normalized_match'] = 4
-            elif title_key in ev_title:
-                score += 3
-                score_breakdown['title_partial'] = 3
-
-        if start_key is not None:
-            ev_start_key = _normalize_start(ev.get('start'))
-            if ev_start_key is not None:
-                diff = abs(ev_start_key - start_key)
-                time_offset = ev_start_key - start_key  # Positive = future, Negative = past
-
-                if diff == 0:
-                    score += 20  # Exact match is very strong signal
-                    score_breakdown['time_exact'] = 20
-                elif diff <= 60:
-                    score += 10
-                    score_breakdown['time_1min'] = 10
-                elif diff <= 180:
-                    score += 5
-                    score_breakdown['time_3min'] = 5
-                elif diff <= 600:
-                    score += 2
-                    score_breakdown['time_10min'] = 2
-
-                # For catch-ups only: prefer entries that aired in the PAST
-                # Catch-ups are always for content that already aired, not upcoming shows
-                if prefer_past:
-                    # Apply distance-based scoring: prefer airings closest to payload time
-                    # This is important for daily shows (e.g., Gutfeld) to select right episode
-                    if diff <= 86400:  # Within 24 hours is reasonable
-                        # Closer to payload = higher score
-                        # Linear decay: 24h diff = 3 points, 0h diff covered by exact/close matches above
-                        hours_diff = diff / 3600
-                        distance_bonus = max(0, 3 - (hours_diff / 8))  # Decreases from 3 to 0 over 24 hours
-                        score += distance_bonus
-                        score_breakdown['distance_bonus'] = round(distance_bonus, 1)
-
-                    if time_offset < -3600:  # More than 1 hour in the past
-                        # This aired well in the past, give bonus
-                        score += 5
-                        score_breakdown['past_bonus'] = 5
-                    elif time_offset > 3600:  # More than 1 hour in the future
-                        # This is upcoming/future content, heavily penalize for catch-ups
-                        score -= 15
-                        score_breakdown['future_penalty'] = -15
-
-        if channel_clean:
-            ev_chan_clean = clean_channel_name(ev.get('channel'))
-            if ev_chan_clean:
-                if ev_chan_clean.lower() == channel_clean.lower():
-                    score += 4
-                    score_breakdown['channel_exact'] = 4
-                elif channel_clean.lower() in ev_chan_clean.lower():
-                    score += 2
-                    score_breakdown['channel_partial'] = 2
-
-        # Prefer major US networks over specialty channels
-        ev_channel = (ev.get('channel') or '').upper()
-        if 'FOXNEWS' in ev_channel or 'FOX NEWS' in ev_channel:
-            score += 5  # Strong preference for Fox News
-            score_breakdown['network_foxnews'] = 5
-        elif 'NBC' in ev_channel or 'CBS' in ev_channel or 'ABC' in ev_channel or 'FOX' in ev_channel:
-            score += 3  # Preference for major broadcast networks
-            score_breakdown['network_major'] = 3
-        elif 'AMC' in ev_channel or 'TNT' in ev_channel or 'USA' in ev_channel or 'TBS' in ev_channel or 'BRAVO' in ev_channel or 'FX' in ev_channel or 'HULU' in ev_channel:
-            score += 4  # Preference for major cable networks
-            score_breakdown['network_cable'] = 4
-        elif 'AFN' in ev_channel or 'MILITARY' in ev_channel:
-            score -= 10  # Strongly deprioritize military/specialty channels
-            score_breakdown['network_afn_penalty'] = -10
-
-        priority = ev.get('priority')
-        if isinstance(priority, int):
-            bonus = max(0, min(priority, 3))
-            score += bonus
-            score_breakdown['priority'] = bonus
-
-        debug_scores.append({
-            'channel': ev.get('channel'),
-            'title': _str(ev.get('title')),
-            'score': score,
-            'breakdown': score_breakdown
-        })
-
-        # Update best if score is higher, OR if score is tied but this entry aired earlier
-        # (for catch-ups, earlier airings are more likely to be originals vs reruns)
-        should_update = False
-        if score > best_score:
-            should_update = True
-        elif score == best_score and best is not None and prefer_past:
-            # Tie-breaker: prefer earlier airing for catch-ups
-            ev_start_key = _normalize_start(ev.get('start'))
-            best_start_key = _normalize_start(best.get('start'))
-            if ev_start_key is not None and best_start_key is not None:
-                if ev_start_key < best_start_key:  # Earlier = smaller timestamp
-                    should_update = True
-                    score_breakdown['earlier_tiebreaker'] = 'preferred'
-
-        if should_update:
-            best_score = score
-            best = ev
-            if score >= 12:
-                break
-
-    # Log top 3 candidates for debugging
-    if debug_scores:
-        sorted_scores = sorted(debug_scores, key=lambda x: x['score'], reverse=True)[:3]
-        logger.debug(f"Top 3 EPG matches for '{title_key}'")
-        for i, entry in enumerate(sorted_scores):
-            breakdown_str = ", ".join([f"{k}={v}" for k, v in entry['breakdown'].items()])
-            logger.debug(f"  Match {i+1}: {entry['channel']} - {entry['title']}", f"score={entry['score']} [{breakdown_str}]")
-
-    if not best:
-        if candidates:
-            best = candidates[0]
+    start = _normalize_start(start_ts)
+    want = clean_channel_name(channel).lower()
+    ranked = []
+    for ev in await asyncio.to_thread(guide.titled, title):
+        key = ev.get('channel') or ''
+        names = {clean_channel_name(key).lower(), clean_channel_name(_epg_channel_display.get(key)).lower()} - {''}
+        same_channel = bool(want) and want in names
+        ev_start = _normalize_start(ev.get('start'))
+        if start is None:
+            diff = 0
+        elif ev_start is None:
+            continue
         else:
-            return None
+            diff = abs(ev_start - start)
+        if not same_channel and (start is None or diff > SAME_AIRING_SEC):
+            continue
+        priority = ev.get('priority')
+        ranked.append((not same_channel, diff, priority if isinstance(priority, int) else 999, len(ranked), ev))
+    if not ranked:
+        return None
 
+    other_channel, _, _, _, best = min(ranked)
     meta = dict(best)
-    chan_key = meta.get('channel')
-    display = None
-    if chan_key:
-        display = _epg_channel_display.get(chan_key)
-        if not display:
-            display = _epg_channel_display.get(clean_channel_name(chan_key))
-    if display:
-        meta.setdefault('channelName', display)
-    if chan_key:
-        meta.setdefault('channelClean', clean_channel_name(chan_key))
+    key = meta.get('channel') or ''
+    if other_channel and (want or len({(r[4].get('channel') or '').lower() for r in ranked}) > 1):
+        meta.pop('channel', None)
+    elif key:
+        display = _epg_channel_display.get(key) or _epg_channel_display.get(clean_channel_name(key))
+        if display:
+            meta.setdefault('channelName', display)
+        meta.setdefault('channelClean', clean_channel_name(key))
+    logger.debug("Backup EPG lookup: matched", f"channel={meta.get('channel')}, title={_str(best.get('title'))}, start={best.get('start')}")
     return meta
 
 # Messages Pushover could not take yet, oldest first. Our only way out is the
@@ -1602,10 +1358,10 @@ async def _handle_notify(request: Request):
     # _write_recording_meta_json for why. Catch-up/movie/series recordings
     # already get theirs elsewhere (metadata_fixer.py / the VOD catalog).
     if action == "recording_completed" and filepath:
-        _epg_data, _ = await _ensure_epg_index()
+        _guide_now = await _load_guide()
         await asyncio.to_thread(
             _write_recording_meta_json, filepath, channel_name, program_name,
-            meta, _epg_data, desc_raw, provider_source_name,
+            meta, _guide_now.channels if _guide_now else {}, desc_raw, provider_source_name,
         )
 
     # For finished items the real file is the source of truth for length — the
@@ -1815,8 +1571,7 @@ async def health():
             'https_cache_size': len(_https_support),
             'https_cache_max': HTTPS_CACHE_MAX_SIZE,
             'https_probes_total': _cache_stats['https_probes'],
-            'memory_warnings': _cache_stats['memory_warnings'],
-            'epg_index_max': EPG_INDEX_MAX_SIZE
+            'epg_programmes': _guide.count if _guide else 0
         }
     })
 

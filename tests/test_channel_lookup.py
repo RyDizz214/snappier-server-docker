@@ -26,6 +26,7 @@ os.environ["EPG_URLS_JSON"] = json.dumps(PROVIDERS)
 
 import requests  # noqa: E402
 import enhanced_webhook as webhook  # noqa: E402
+import guide_cache  # noqa: E402
 import metadata_fixer  # noqa: E402
 import xtream_cache  # noqa: E402
 
@@ -96,11 +97,11 @@ class XtreamCache(Base):
 class WebhookResolver(Base):
     def resolve(self, name, title, airing, provider=None):
         ev = {"title": title, "start": "20270115080000 +0000", "stop": "20270115090000 +0000"}
-        index = {"by_channel": {c.lower(): [ev] for c in airing}}
+        guide = guide_cache.Guide({}, [dict(ev, channel=c) for c in airing])
 
-        async def fake_index():
-            return {}, index
-        with mock.patch.object(webhook, "_ensure_epg_index", fake_index), \
+        async def fake_guide():
+            return guide
+        with mock.patch.object(webhook, "_load_guide", fake_guide), \
                 mock.patch.object(webhook, "_xtream_cache", xtream_cache):
             return asyncio.run(webhook._resolve_channel_by_name([name], title, T0, T1, provider))
 
