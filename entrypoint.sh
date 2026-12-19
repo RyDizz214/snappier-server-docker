@@ -18,7 +18,6 @@ EPG_INTERVAL_HOURS="${EPG_INTERVAL_HOURS:-${EPG_REFRESH_INTERVAL:-24}}"
 
 ENABLE_REMUX="${ENABLE_REMUX:-0}"
 DOWNLOAD_SPEED_LIMIT_MBS="${DOWNLOAD_SPEED_LIMIT_MBS:-0}"
-GRACEFUL_SHUTDOWN_TIMEOUT="${GRACEFUL_SHUTDOWN_TIMEOUT:-10}"  # seconds to wait for processes to shutdown gracefully
 
 RECORDINGS_DIR="${RECORDINGS_DIR:-/root/SnappierServer/Recordings}"
 MOVIES_DIR="${MOVIES_DIR:-/root/SnappierServer/Movies}"
@@ -31,7 +30,6 @@ SCHEDULES="${SCHEDULES:-/root/SnappierServer/Recordings/schedules.json}"
 # Notify (FastAPI webhook)
 NOTIFICATION_HTTP_PORT="${NOTIFICATION_HTTP_PORT:-9080}"
 NOTIFICATION_BIND="${NOTIFICATION_BIND:-0.0.0.0}"
-NOTIFICATION_SSE_PATH="${NOTIFICATION_SSE_PATH:-/events}"
 
 # Health monitor helpers
 HEALTH_INTERVAL_SEC="${HEALTH_INTERVAL_SEC:-30}"
@@ -142,133 +140,76 @@ log "==================================="
 # -----------------------------
 # Helpers: Notify webhook
 # -----------------------------
+# Keep a helper running. Without this a crashed one stays away, unnoticed, until
+# the next container start. Its own session lets us end what it leaves behind:
+# orphaned uvicorn workers would keep the port busy.
+supervise () {  # <name> <command...>
+  local name="$1"; shift
+  (
+    delay=5
+    while :; do
+      began=$SECONDS
+      rc=0
+      setsid "$@" >>"${LOG_ROOT}/${name}.log" 2>&1 & pid=$!
+      wait "$pid" || rc=$?
+      kill -9 -- "-$pid" 2>/dev/null || true
+      (( SECONDS - began < 600 )) || delay=5
+      log "WARN: ${name} stopped (exit ${rc}); starting it again in ${delay}s"
+      sleep "$delay"
+      delay=$(( delay * 2 < 60 ? delay * 2 : 60 ))
+    done
+  ) &
+}
+
 start_notify () {
   # Port 0 disables notify entirely
   [[ "${NOTIFICATION_HTTP_PORT}" == "0" ]] && { log "notify disabled (port=0)"; return; }
 
-  local URL="http://${NOTIFICATION_BIND}:${NOTIFICATION_HTTP_PORT}"
-  local HEALTH="${URL}/health"
-  local WAIT_SECS=45
-  local LOCK_FILE="/tmp/notify.lock"
-  local PID_FILE="/tmp/notify.pid"
-
-  # Acquire exclusive lock to prevent race conditions
-  exec 200>"${LOCK_FILE}"
-  if ! flock -n 200; then
-    log "Another instance is managing notify_webhook startup, waiting..."
-    flock 200  # Wait for lock
-    # Check if webhook is now running
-    if curl -fsS "${HEALTH}" >/dev/null 2>&1; then
-      log "notify_webhook is running (started by another instance)"
-      return
-    fi
-  fi
-
-  # Check if existing process is alive and valid
-  if [[ -f "${PID_FILE}" ]]; then
-    local existing_pid=$(cat "${PID_FILE}" 2>/dev/null || echo "")
-    if [[ -n "${existing_pid}" ]] && kill -0 "${existing_pid}" 2>/dev/null; then
-      # Process exists, verify it's actually the webhook
-      local cmd=$(ps -p "${existing_pid}" -o comm= 2>/dev/null || echo "")
-      if [[ "$cmd" == "python3" ]] || [[ "$cmd" == python* ]]; then
-        # Double-check via health endpoint
-        if curl -fsS -m 2 "${HEALTH}" >/dev/null 2>&1; then
-          log "notify_webhook already running at ${URL} (PID ${existing_pid})"
-          flock -u 200
-          return
-        else
-          log "WARN: Process ${existing_pid} exists but health check failed, restarting"
-        fi
-      else
-        log "WARN: Stale PID file points to non-Python process (${cmd}), cleaning up"
-        rm -f "${PID_FILE}"
-      fi
-    else
-      log "Stale PID file found, starting fresh"
-      rm -f "${PID_FILE}"
-    fi
-  fi
-
   : > "${LOG_ROOT}/notify.log" || true
   log "starting notify_webhook on ${NOTIFICATION_BIND}:${NOTIFICATION_HTTP_PORT} ..."
+  export NOTIFICATION_HTTP_BIND="${NOTIFICATION_BIND}"
+  export WEBHOOK_LOG_LEVEL="${WEBHOOK_LOG_LEVEL:-DEBUG}"
+  supervise notify uvicorn --app-dir=/opt/notify \
+    --host="${NOTIFICATION_BIND}" \
+    --port="${NOTIFICATION_HTTP_PORT}" \
+    --workers=2 \
+    --timeout-keep-alive=30 \
+    --log-level=info \
+    enhanced_webhook:app
 
-  (
-    export NOTIFICATION_HTTP_BIND="${NOTIFICATION_BIND}"
-    export WEBHOOK_LOG_LEVEL="${WEBHOOK_LOG_LEVEL:-DEBUG}"
-    cd /opt/notify
-    exec uvicorn \
-      --host="${NOTIFICATION_BIND}" \
-      --port="${NOTIFICATION_HTTP_PORT}" \
-      --workers=2 \
-      --timeout-keep-alive=30 \
-      --log-level=info \
-      enhanced_webhook:app >>"${LOG_ROOT}/notify.log" 2>&1
-  ) &
-
-  local new_pid=$!
-  echo "$new_pid" > "${PID_FILE}"
-  log "Started notify_webhook with PID ${new_pid}"
-
-  # Release lock after starting (but keep waiting for health check)
-  flock -u 200
-
-  # Wait until healthy (or time out)
-  local i=0
-  until curl -fsS -m 2 "${HEALTH}" >/dev/null 2>&1; do
-    # Check if process is still alive
-    if ! kill -0 "${new_pid}" 2>/dev/null; then
-      log "ERROR: notify_webhook process ${new_pid} died during startup"
-      tail -n 200 "${LOG_ROOT}/notify.log" || true
-      return 1
+  local tries
+  for tries in {1..90}; do
+    if curl -fsS -m 2 "http://${NOTIFICATION_BIND}:${NOTIFICATION_HTTP_PORT}/health" >/dev/null 2>&1; then
+      log "notify_webhook is up"
+      return
     fi
-    sleep 0.5; i=$((i+1))
-    if [[ $((i/2)) -ge ${WAIT_SECS} ]]; then
-      log "WARN: notify_webhook did not come up after ${WAIT_SECS}s; recent log lines:"
-      tail -n 200 "${LOG_ROOT}/notify.log" || true
-      break
-    fi
+    sleep 0.5
   done
-
-  if curl -fsS -m 2 "${HEALTH}" >/dev/null 2>&1; then
-    log "notify_webhook is up at ${URL} (PID ${new_pid})"
-  else
-    log "WARN: notify_webhook may not be healthy"
-  fi
+  log "WARN: notify_webhook did not come up; recent log lines:"
+  tail -n 200 "${LOG_ROOT}/notify.log" || true
 }
 
 # -----------------------------
 # Helpers: other background jobs
 # -----------------------------
 start_helpers () {
-  # health_watcher.py
-  if [[ -f /opt/scripts/health_watcher.py ]]; then
-    log "Starting health_watcher ..."
-    ( exec python3 -u /opt/scripts/health_watcher.py >>"${LOG_ROOT}/health_watcher.log" 2>&1 ) & echo $! > /tmp/health_watcher.pid
-  fi
+  log "Starting health_watcher, metadata_fixer and log_monitor ..."
+  supervise health_watcher python3 -u /opt/scripts/health_watcher.py
+  # Completes channel, logo, description and times in the .meta.json files
+  supervise metadata_fixer python3 -u /opt/scripts/metadata_fixer.py
 
-  # metadata_fixer.py — fixes bare time strings in catch-up .meta.json files
-  if [[ -f /opt/scripts/metadata_fixer.py ]]; then
-    log "Starting metadata_fixer ..."
-    ( exec python3 -u /opt/scripts/metadata_fixer.py >>"${LOG_ROOT}/metadata_fixer.log" 2>&1 ) & echo $! > /tmp/metadata_fixer.pid
-  fi
-
-  # log_monitor.sh — starts AFTER notify so it can post to /notify
-  if [[ -x /opt/scripts/log_monitor.sh && "${NOTIFICATION_HTTP_PORT}" != "0" ]]; then
+  # Reads the CLI's log and posts to notify_webhook
+  if [[ "${NOTIFICATION_HTTP_PORT}" != "0" ]]; then
     local notify_host="127.0.0.1"
     if [[ "${NOTIFICATION_BIND}" =~ ^(127\.0\.0\.1|localhost)$ ]]; then
       notify_host="${NOTIFICATION_BIND}"
     fi
-    local NOTIFY_URL="http://${notify_host}:${NOTIFICATION_HTTP_PORT}/notify"
-    log "Starting log_monitor ..."
-    (
-      export NOTIFY_URL="${NOTIFY_URL}"
-      export LOG_DIR="${LOG_ROOT}"
-      export LOG="${SNAP_LOG_FILE}"
-      export SCHEDULES_PATH="${SCHEDULES}"
-      exec /opt/scripts/log_monitor.sh >>"${LOG_ROOT}/log_monitor.log" 2>&1
-    ) & echo $! > /tmp/log_monitor.pid
+    supervise log_monitor env \
+      NOTIFY_URL="http://${notify_host}:${NOTIFICATION_HTTP_PORT}/notify" \
+      LOG_DIR="${LOG_ROOT}" LOG="${SNAP_LOG_FILE}" SCHEDULES_PATH="${SCHEDULES}" \
+      RECORDINGS_DIR="${RECORDINGS_DIR}" \
+      /opt/scripts/log_monitor.sh
   fi
-
 }
 
 # -----------------------------
@@ -304,59 +245,29 @@ build_args () {
   ARGS+=( --recordings "${RECORDINGS_DIR}" --movies "${MOVIES_DIR}" --series "${SERIES_DIR}" )
 }
 
-# -----------------------------
-# Cleanup on stop
-# -----------------------------
-cleanup () {
-  log "shutting down ..."
-
-  # Give log_monitor extra time to process pending remux completion events
-  # This is critical for catch-ups with remux enabled - they wait for [remux] deleted event
-  # to send the catchup_completed notification
-  if [[ -f /tmp/log_monitor.pid ]]; then
-    local log_monitor_pid=$(cat /tmp/log_monitor.pid 2>/dev/null)
-    if [[ -n "$log_monitor_pid" ]] && kill -0 "$log_monitor_pid" 2>/dev/null; then
-      log "Allowing log_monitor ($log_monitor_pid) to process pending events before shutdown (waiting 10 seconds)..."
-      # Wait for log_monitor to catch up with the log file
-      # This allows remux completion events to be properly processed
-      sleep 10  # Give time for final log entries to be written and processed
-      log "Proceeding with graceful shutdown of all processes (timeout: ${GRACEFUL_SHUTDOWN_TIMEOUT}s)..."
-    fi
-  fi
-
-  # Kill all background processes with graceful shutdown
-  for f in /tmp/notify.pid /tmp/health_watcher.pid /tmp/metadata_fixer.pid /tmp/log_monitor.pid; do
-    if [[ -f "$f" ]]; then
-      local pid=$(cat "$f" 2>/dev/null)
-      if [[ -n "$pid" ]]; then
-        # Try graceful shutdown first (SIGTERM)
-        if kill -0 "$pid" 2>/dev/null; then
-          log "Shutting down process $pid gracefully..."
-          kill -TERM "$pid" 2>/dev/null || true
-
-          # Wait up to GRACEFUL_SHUTDOWN_TIMEOUT seconds for graceful shutdown
-          # to allow remux operations to complete and be logged
-          local max_iterations=$((GRACEFUL_SHUTDOWN_TIMEOUT * 2))  # 0.5s per iteration
-          local count=0
-          while kill -0 "$pid" 2>/dev/null && [[ $count -lt $max_iterations ]]; do
-            sleep 0.5
-            count=$((count + 1))
-          done
-
-          # Force kill if still running
-          if kill -0 "$pid" 2>/dev/null; then
-            log "Process $pid did not shutdown gracefully, forcing kill..."
-            kill -9 "$pid" 2>/dev/null || true
-          fi
-        fi
+# The helper logs live as long as the container, which can be months
+trim_logs () {
+  local f
+  while sleep 3600; do
+    for f in "${LOG_ROOT}"/*.log; do
+      if [[ -f "$f" && $(wc -c <"$f") -gt 20000000 ]]; then
+        tail -c 5000000 "$f" >"$f.tmp" && cat "$f.tmp" >"$f"
+        rm -f "$f.tmp"
       fi
-      rm -f "$f"
-    fi
+    done
   done
-
-  exit 0
 }
-trap cleanup SIGINT SIGTERM
+
+# The CLI keeps reminders outside the mounted folders, so replacing the
+# container (every update) lost them. Keep them beside schedules.json.
+keep_reminders () {
+  local file=/root/SnappierServer/reminders.json kept="${RECORDINGS_DIR}/reminders.json"
+  if [[ -f "$file" && ! -L "$file" ]]; then
+    mv "$file" "$kept" || return 0   # somebody mounts it already
+  fi
+  [[ -e "$kept" ]] || : >"$kept"
+  ln -sfn "$kept" "$file"
+}
 
 # -----------------------------
 # Boot sequence
@@ -366,6 +277,9 @@ start_notify
 
 # 2) Bring up the rest
 start_helpers
+
+trim_logs &
+keep_reminders || log "WARN: reminders will not survive an update"
 
 # 3) Locate binary
 SNAPPIER_BIN="/opt/SnappierServer/snappier-server-cli"

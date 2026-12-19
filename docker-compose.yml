@@ -41,7 +41,6 @@ services:
       PORT: "8000"
       SNAPPIER_DOMAIN: "${SNAPPIER_DOMAIN:-snappier.local}"
       SNAPPIER_API_TOKEN: "${SNAPPIER_API_TOKEN:-}"
-      LOG_ROTATE_ENABLED: "0"
 
       # EPG
       ENABLE_EPG: "${ENABLE_EPG:-1}"
@@ -52,7 +51,6 @@ services:
       ENABLE_REMUX: "${ENABLE_REMUX:-0}"
       USE_CURL_TO_DOWNLOAD: "${USE_CURL_TO_DOWNLOAD:-false}"
       DOWNLOAD_SPEED_LIMIT_MBS: "${DOWNLOAD_SPEED_LIMIT_MBS:-0}"
-      RECORDING_NOTIFY_URL: "http://127.0.0.1:9080/notify"
 
       # Catch-up extension
       CATCHUP_EXTENSION_ENABLED: "${CATCHUP_EXTENSION_ENABLED:-1}"
@@ -70,7 +68,6 @@ services:
 
       # Notification webhook
       NOTIFICATION_HTTP_PORT: "${NOTIFICATION_HTTP_PORT:-9080}"
-      NOTIFICATION_SSE_PATH: "${NOTIFICATION_SSE_PATH:-/events}"
 
       # Pushover
       PUSHOVER_USER_KEY: "${PUSHOVER_USER_KEY:-}"

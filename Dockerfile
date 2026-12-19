@@ -262,7 +262,7 @@ RUN set -eux; \
 
 # Notification webhook + helper scripts
 COPY notify/enhanced_webhook.py notify/tmdb_helper.py /opt/notify/
-COPY scripts/health_watcher.py scripts/log_monitor.sh scripts/metadata_fixer.py scripts/timestamp_helpers.py scripts/xtream_cache.py /opt/scripts/
+COPY scripts/guide_cache.py scripts/health_watcher.py scripts/log_follow.py scripts/log_monitor.sh scripts/metadata_fixer.py scripts/timestamp_helpers.py scripts/xtream_cache.py /opt/scripts/
 RUN chmod +x /opt/scripts/*.sh 2>/dev/null || true
 
 # FFmpeg wrapper (becomes /usr/local/bin/ffmpeg, calls ffmpeg.real under the hood)
@@ -294,7 +294,6 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Default environment variables (TZ intentionally unset — set via .env)
 ENV PORT=8000 \
     NOTIFICATION_HTTP_PORT=9080 \
-    NOTIFICATION_SSE_PATH=/events \
     NOTIFY_TITLE_PREFIX="Snappier" \
     SNAPPY_API_BASE="http://127.0.0.1:8000" \
     SNAPPY_API_TIMEOUT=5 \

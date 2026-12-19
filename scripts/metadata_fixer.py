@@ -79,64 +79,35 @@ def format_utc(dt):
     return utc.strftime("%Y%m%d%H%M%S") + " +0000"
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guide_cache
+try:
+    import xtream_cache
+except ImportError:
+    xtream_cache = None
+
+
 # ── EPG cache for channel enrichment ──────────────────────────────────────
-_epg_channels = {}
-_epg_by_title = {}  # normalized_title -> [programme, ...]
-_epg_mtime = 0.0
+_guide = None
+_guide_mtime = None
 
 
-_epg_by_channel = {}
-
-def _load_epg_cache():
-    """Load (or reload) EPG cache JSON, building title and channel indexes for fast lookup."""
-    global _epg_channels, _epg_by_title, _epg_by_channel, _epg_mtime
+def _load_guide():
+    """The current guide; the previous one while the CLI is rewriting the file; None without any."""
+    global _guide, _guide_mtime
     try:
-        mt = os.path.getmtime(EPG_CACHE_PATH)
-    except OSError:
-        return {}, {}, {}
-    if _epg_by_title and mt == _epg_mtime:
-        return _epg_channels, _epg_by_title, _epg_by_channel
-    try:
-        with open(EPG_CACHE_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        _epg_channels = raw.get("channels") or {}
-        programmes = raw.get("programmes") or []
-        _epg_by_title = {}
-        _epg_by_channel = {}
-        for prog in programmes:
-            t = _normalize_title(prog.get("title"))
-            if t:
-                _epg_by_title.setdefault(t, []).append(prog)
-            chan = (prog.get("channel") or "").lower()
-            if chan:
-                _epg_by_channel.setdefault(chan, []).append(prog)
-        _epg_mtime = mt
-        print(f"[metadata_fixer] Loaded EPG cache ({len(_epg_channels)} channels, {len(programmes)} programmes, {len(_epg_by_title)} unique titles, {len(_epg_by_channel)} channel IDs)")
-        sys.stdout.flush()
-    except Exception as e:
+        mtime = os.path.getmtime(EPG_CACHE_PATH)
+        if _guide is None or mtime != _guide_mtime:
+            _guide, _guide_mtime = guide_cache.load(EPG_CACHE_PATH), mtime
+            print(f"[metadata_fixer] Loaded EPG cache ({len(_guide.channels)} channels, {_guide.count} programmes)")
+            sys.stdout.flush()
+    except (OSError, ValueError) as e:
         print(f"[metadata_fixer] WARN: cannot load EPG cache: {e}")
         sys.stdout.flush()
-        return {}, {}, {}
-    return _epg_channels, _epg_by_title, _epg_by_channel
+    return _guide
 
 
-def _normalize_title(title):
-    """Lowercase, strip unicode superscripts/tags, collapse whitespace."""
-    if not title:
-        return ""
-    # Handle dict-style titles from EPG: {"_": "Title Text", "lang": "en"}
-    if isinstance(title, dict):
-        title = title.get("_") or title.get("text") or ""
-        if not title:
-            return ""
-    if not isinstance(title, str):
-        return ""
-    # Remove common unicode superscript/modifier markers (e.g. ᴸᶦᵛᵉ, ᴺᵉʷ)
-    # Covers: Spacing Modifier Letters (ʷ U+02B0-02FF), Phonetic Extensions (U+1D2C-1DFF),
-    # Superscripts/Subscripts (U+2070-209F)
-    t = re.sub(r'[\u02b0-\u02ff\u1d2c-\u1dff\u2070-\u209f]+', '', title)
-    t = re.sub(r'[^\w\s]', '', t)
-    return re.sub(r'\s+', ' ', t).strip().lower()
+_normalize_title = guide_cache.title_key
 
 
 def _is_catchup_filename(filename):
@@ -147,14 +118,6 @@ def _is_catchup_filename(filename):
 
 
 FFMPEG_WRAPPER_LOG = os.environ.get("FFMPEG_WRAPPER_LOG", "/root/SnappierServer/logs/ffmpeg_wrapper.log")
-
-# Import the shared Xtream cache for stream_id → epg_channel_id resolution
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    import xtream_cache
-except ImportError:
-    xtream_cache = None
-
 
 def _extract_timeshift_info(filename):
     """Extract air time, provider domain, and stream ID from ffmpeg wrapper log.
@@ -299,8 +262,8 @@ def epg_lookup_channel(programme_name, download_ts="", airtime=None, epg_channel
 
     Returns (channel_name, logo_url, description) or (None, None, None) if not found.
     """
-    channels, by_title, by_channel = _load_epg_cache()
-    if not by_title:
+    guide = _load_guide()
+    if not guide:
         return None, None, None
 
     title_norm = _normalize_title(programme_name)
@@ -314,7 +277,7 @@ def epg_lookup_channel(programme_name, download_ts="", airtime=None, epg_channel
 
     # Build candidate sets using indexes — O(1) lookups instead of scanning all programmes
     candidate_sets = []
-    chan_progs = by_channel.get(epg_channel_id.lower(), []) if epg_channel_id else []
+    chan_progs = guide.channel(epg_channel_id)
     if chan_progs:
         # Try exact title match first
         channel_filtered = [c for c in chan_progs if _normalize_title(c.get("title")) == title_norm]
@@ -329,7 +292,7 @@ def epg_lookup_channel(programme_name, download_ts="", airtime=None, epg_channel
     # Searching every channel by title lets a same-titled show on another
     # provider's channel win (wrong channel name and logo).
     if not chan_progs:
-        candidates = by_title.get(title_norm)
+        candidates = guide.titled(title_norm)
         if candidates:
             candidate_sets.append(candidates)
 
@@ -445,7 +408,7 @@ def epg_lookup_channel(programme_name, download_ts="", airtime=None, epg_channel
         return None, None, None
 
     chan_key = best.get("channel") or ""
-    ch_meta = channels.get(chan_key) or {}
+    ch_meta = guide.channels.get(chan_key) or {}
 
     # Resolve display name
     display_name = ch_meta.get("displayName") or ch_meta.get("name") or ""
@@ -458,6 +421,14 @@ def epg_lookup_channel(programme_name, download_ts="", airtime=None, epg_channel
     if isinstance(raw_desc, dict):
         raw_desc = raw_desc.get("_") or raw_desc.get("text") or ""
     description = raw_desc if isinstance(raw_desc, str) else ""
+
+    # Found by title alone while several channels air it: the show is known, the
+    # channel is not. No name or logo is better than another channel's.
+    if not chan_progs:
+        airing = {(p.get("channel") or "").lower() for p in candidate_sets[0]
+                  if abs((_parse_epg_timestamp(p.get("start")) or 0) - (_parse_epg_timestamp(best.get("start")) or 0)) <= 120}
+        if len(airing) > 1:
+            return None, None, description or None
 
     # Fallback: clean the channel key itself if no display name
     if not display_name and chan_key:
