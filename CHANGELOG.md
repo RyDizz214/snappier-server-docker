@@ -13,7 +13,7 @@ of its own. A fix to this image alone, with the CLI unchanged, is released under
 the current version: its image is rebuilt and the fix is listed in that
 version's entry with the rebuild date.
 
-## [2.0.7-15] — 2026-12-13, image rebuilt 2026-12-17 and 2026-12-19
+## [2.0.7-15] — 2026-12-13, image rebuilt 2026-12-17, 2026-12-19 and 2026-12-29
 
 Tracks upstream's 2.0.7 CLI. The image was rebuilt on 2026-12-17, with the CLI
 unchanged, to fix this image's notification and metadata scripts for a change
@@ -27,7 +27,7 @@ in how CLI 2.0.7 downloads (see Fixed).
   configuration, and `config.json` is not modified on upgrade.
 - FFmpeg stays at **9.0.1**, on Ubuntu 26.04 LTS.
 
-### Removed (2026-12-29; in images built after this date)
+### Removed (image rebuilt 2026-12-29)
 
 - **`CATCHUP_BUFFER_MINUTES` and `CATCHUP_EXTENSION_ENABLED`.** They made
   `ffmpeg-wrapper.sh` ask the provider for extra minutes by changing the
