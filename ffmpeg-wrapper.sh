@@ -3,10 +3,6 @@ set -euo pipefail
 
 # -------- Config (env tunables) --------
 
-# Catch-up download extension
-CATCHUP_EXTENSION_ENABLED="${CATCHUP_EXTENSION_ENABLED:-1}"
-CATCHUP_BUFFER_MINUTES="${CATCHUP_BUFFER_MINUTES:-5}"
-
 # Network flags (only flags snappier-server doesn't already pass)
 # Snappier natively sets: -reconnect 1, -reconnect_streamed 1, -reconnect_at_eof 1, -reconnect_delay_max 2
 # We only add: network error recovery + timeouts
@@ -32,13 +28,6 @@ log(){
     printf '[ffmpeg-wrapper] %s %s\n' "$(date -u +%FT%TZ)" "$*" >> "${LOG_FILE}" 2>/dev/null || true
   fi
 }
-
-# Warn loudly if the pre-2.0.0 name is still set. Falling back to the default
-# silently would quietly change every catch-up download length.
-if [[ -n "${CATCHUP_BUFFER_SECONDS:-}" ]]; then
-  log "WARNING: CATCHUP_BUFFER_SECONDS is no longer read (removed in 2.0.0)." \
-      "Use CATCHUP_BUFFER_MINUTES instead — currently ${CATCHUP_BUFFER_MINUTES} minute(s)."
-fi
 
 # -------- Helpers --------
 is_http_like(){ [[ "$1" == http://* || "$1" == https://* ]]; }
@@ -147,58 +136,13 @@ ensure_transcode_safety_flags(){
   ARGS=("${new_args[@]}")
 }
 
-# -------- Catch-up detection --------
-is_catchup_download(){
-  # Detect catch-up/timeshift downloads by checking for /timeshift/ in input URL
-  local prev_arg=""
-  for arg in "$@"; do
-    if [[ "$prev_arg" == "-i" ]] && [[ "$arg" == *"/timeshift/"* ]]; then
-      return 0
-    fi
-    prev_arg="$arg"
-  done
-  return 1
-}
-
-# Modify timeshift URL to request more minutes for catch-up buffer
-# Format: .../timeshift/.../MINUTES/DATE-TIME/segment.ts
-# Changes: /MINUTES/ -> /(MINUTES + BUFFER_MINUTES)/
-extend_timeshift_url(){
-  local url="$1"
-
-  # Match and extract the duration minutes from the URL pattern
-  if [[ "$url" =~ /timeshift/([^/]+)/([^/]+)/([0-9]+)/ ]]; then
-    local user="${BASH_REMATCH[1]}"
-    local uuid="${BASH_REMATCH[2]}"
-    local minutes="${BASH_REMATCH[3]}"
-    local new_minutes=$((minutes + CATCHUP_BUFFER_MINUTES))
-
-    # Replace the old duration with new duration in the URL
-    local modified_url="${url/\/timeshift\/${user}\/${uuid}\/${minutes}\//\/timeshift\/${user}\/${uuid}\/${new_minutes}\/}"
-    echo "$modified_url"
-    log "Extended timeshift: ${minutes}m -> ${new_minutes}m (added ${CATCHUP_BUFFER_MINUTES}m buffer)"
-    return 0
-  fi
-
-  # If no match, return original URL unchanged
-  echo "$url"
-  return 1
-}
-
 main(){
   START_TIME=$(date +%s%N)
   ARGS=()
   SAW_NET_INPUT=0
-  IS_CATCHUP=0
   HAS_TS_INPUT=0
   HAS_MKV_OUTPUT=0
   PREV_ARG=""
-
-  # Check if this is a catch-up download
-  if [[ "${CATCHUP_EXTENSION_ENABLED}" == "1" ]] && is_catchup_download "$@"; then
-    IS_CATCHUP=1
-    log "Detected catch-up download, extending timeshift buffer by ${CATCHUP_BUFFER_MINUTES}m"
-  fi
 
   for a in "$@"; do
     if is_http_like "$a"; then
@@ -214,13 +158,7 @@ main(){
       HAS_MKV_OUTPUT=1
     fi
 
-    # Modify timeshift URL for catch-up downloads (extend minutes parameter in URL)
-    rewritten="$a"
-    if [[ "${IS_CATCHUP}" == "1" ]] && [[ "$PREV_ARG" == "-i" ]]; then
-      rewritten="$(extend_timeshift_url "$a")"
-    fi
-
-    ARGS+=("$rewritten")
+    ARGS+=("$a")
     PREV_ARG="$a"
   done
 
@@ -418,19 +356,11 @@ main(){
   DURATION_MS=$(( (END_TIME - START_TIME) / 1000000 ))
   log "Wrapper initialization took ${DURATION_MS}ms before launching ffmpeg"
 
-  # For catch-up downloads, add -readrate 0 to download at full speed
-  # (ffmpeg 8.0+ defaults to ~1x real-time for MPEG-TS network streams)
-  READRATE_FLAGS=()
-  if [[ "${IS_CATCHUP}" == "1" ]]; then
-    READRATE_FLAGS=( -readrate 0 )
-    log "Adding -readrate 0 for full-speed catch-up download"
-  fi
-
   # Run ffmpeg as child process (not exec) so wrapper stays alive
   # This allows Snappier to detect successful process spawn and log callbacks
   if [[ "${SAW_NET_INPUT}" == "1" ]]; then
-    log "Executing: ${FFMPEG_REAL} ${READRATE_FLAGS[*]} ${NET_FLAGS[*]} ${ARGS[*]}"
-    "${FFMPEG_REAL}" "${READRATE_FLAGS[@]}" "${NET_FLAGS[@]}" "${ARGS[@]}"
+    log "Executing: ${FFMPEG_REAL} ${NET_FLAGS[*]} ${ARGS[*]}"
+    "${FFMPEG_REAL}" "${NET_FLAGS[@]}" "${ARGS[@]}"
     exit $?
   else
     # Pure file/local remux path: no extra flags at all

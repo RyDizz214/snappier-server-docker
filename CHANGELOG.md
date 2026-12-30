@@ -27,6 +27,19 @@ in how CLI 2.0.7 downloads (see Fixed).
   configuration, and `config.json` is not modified on upgrade.
 - FFmpeg stays at **9.0.1**, on Ubuntu 26.04 LTS.
 
+### Removed (2026-12-29; in images built after this date)
+
+- **`CATCHUP_BUFFER_MINUTES` and `CATCHUP_EXTENSION_ENABLED`.** They made
+  `ffmpeg-wrapper.sh` ask the provider for extra minutes by changing the
+  catch-up link given to FFmpeg. Since CLI 2.0.7, Snappier Server downloads
+  through a relay inside the container and FFmpeg only gets the relay's local
+  address, so there is no link left to change and the settings did nothing.
+  Delete them from your `.env`; leaving them there does no harm. The wrapper's
+  `-readrate 0` for catch-ups is gone for the same reason. Download speed is
+  not affected.
+- To get the extra minutes back, see "Add extra minutes to catch-up downloads"
+  under Advanced in the README.
+
 ### Fixed (second rebuild of 2026-12-19)
 
 - **Crashed helper scripts are restarted.** The webhook, log monitor, metadata
@@ -130,12 +143,10 @@ in how CLI 2.0.7 downloads (see Fixed).
 
 ### Known limitations
 
-- The +5-minute catch-up buffer (`CATCHUP_BUFFER_MINUTES`) and `-readrate 0`
-  in `ffmpeg-wrapper.sh` no longer apply on CLI 2.0.7. Both rewrote the
-  provider's timeshift URL, which ffmpeg no longer sees. Catch-ups are the
-  programme's exact length again. Download speed is unaffected; the relay
-  already downloads at full speed. Upstream's `recording_padding_*` settings
-  cover live recordings only.
+- The +5-minute catch-up buffer no longer works on CLI 2.0.7, so its settings
+  have been removed (see Removed). Catch-ups are the programme's exact length
+  again. Upstream's `recording_padding_*` settings cover live recordings only.
+  The README describes a workaround for setups behind nginx.
 
 ## [2.0.6-24] — 2026-11-16
 

@@ -13,8 +13,7 @@ Intel/AMD (`amd64`) and ARM (`arm64`) — no building required.
 
 Ships Snappier Server CLI **2.0.7-15** and FFmpeg **9.0.1** on Ubuntu **26.04
 LTS**. See
-[CHANGELOG.md](CHANGELOG.md) for what changed and for upgrade notes — 2.0.0
-renames `CATCHUP_BUFFER_SECONDS` to `CATCHUP_BUFFER_MINUTES`.
+[CHANGELOG.md](CHANGELOG.md) for what changed and for upgrade notes.
 
 Image versions follow upstream Snappier Server versioning: the image tag is the
 version of the CLI inside it, with no numbers or suffixes added by this
@@ -117,7 +116,6 @@ Edit `.env` and uncomment / fill in these:
 | Your IPTV provider's EPG (TV guide)   | `EPG_URLS_JSON=[{...}]` *(see comments in example.env)*     |
 | Push notifications on your phone      | `PUSHOVER_USER_KEY=…` and `PUSHOVER_APP_TOKEN=…`            |
 | Commercial skipping on recordings     | `ENABLE_COMSKIP=true` *(CPU-heavy; takes minutes per recording)* |
-| Longer catch-up safety margin         | `CATCHUP_BUFFER_MINUTES=10` *(default is 5; has no effect on CLI 2.0.7 and later, see the CHANGELOG)* |
 | Posters & descriptions in notifications | `TMDB_API_KEY=…` *(free key from themoviedb.org; enriches notification messages only — Snappier still records fine without it)* |
 
 After any change to `.env`, restart:
@@ -298,6 +296,110 @@ COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml:docker-compose.host-ffmpe
 ```
 
 Then just `docker compose up -d`.
+
+</details>
+
+<details>
+<summary>Add extra minutes to catch-up downloads (workaround, needs nginx)</summary>
+
+Catch-ups are cut at the programme's listed end, so a show that runs late or a
+channel that is a minute behind loses its ending. Older versions of this image
+could add a few minutes (`CATCHUP_BUFFER_MINUTES`). That stopped working with
+CLI 2.0.7: Snappier Server now downloads through a relay of its own and FFmpeg
+never sees the provider's link, so the setting has been removed.
+
+If the Snappier app reaches your server through **nginx**, nginx can do it
+instead. The app sends the catch-up link in a `POST /SaveCatchup` request, and
+nginx can raise the length in that link before Snappier Server gets it.
+
+**1.** Install nginx's Lua module. On Debian and Ubuntu:
+
+```bash
+sudo apt install libnginx-mod-http-lua
+```
+
+**2.** Save this as `/etc/nginx/lua/catchup-extend.lua`:
+
+```lua
+-- Ask the provider for a few more minutes on catch-up downloads.
+-- Only the length inside the catch-up link changes. Anything unexpected is
+-- passed on untouched.
+local EXTRA = 5  -- minutes to add
+
+local LINK = [[(\\?/timeshift\\?/[^/\\"]+\\?/[^/\\"]+\\?/)(\d{1,3})(\\?/)]]
+          .. [[(\d{4})-(\d\d)-(\d\d)(:|%3A)(\d\d)-(\d\d)]]
+
+-- Seconds since 1970 for a UTC date and time
+local function epoch(y, mo, d, h, mi)
+  y, mo = tonumber(y), tonumber(mo)
+  if mo <= 2 then y, mo = y - 1, mo + 12 end
+  local days = 365 * y + math.floor(y / 4) - math.floor(y / 100)
+    + math.floor(y / 400) + math.floor((153 * (mo - 3) + 2) / 5) + d - 719469
+  return days * 86400 + h * 3600 + mi * 60
+end
+
+local ok = pcall(function()
+  if ngx.req.get_method() ~= "POST" then return end
+  ngx.req.read_body()
+  local body, note = ngx.req.get_body_data(), nil
+  if body then
+    body = ngx.re.gsub(body, LINK, function(m)
+      local mins = tonumber(m[2])
+      -- Never ask for time that has not aired yet
+      local aired = math.floor(
+        (ngx.time() - epoch(m[4], m[5], m[6], m[8], m[9])) / 60) - mins
+      local add = math.max(0, math.min(EXTRA, aired))
+      note = mins .. " + " .. add .. " min"
+      return m[1] .. (mins + add) .. m[3] .. m[4] .. "-" .. m[5] .. "-"
+        .. m[6] .. m[7] .. m[8] .. "-" .. m[9]
+    end, "joi")
+  end
+  if note then ngx.req.set_body_data(body) end
+  -- Do not log the link itself: it contains your provider login
+  ngx.log(ngx.WARN, "catchup-extend: ", note or "no link found, not changed")
+end)
+if not ok then ngx.log(ngx.ERR, "catchup-extend: failed, not changed") end
+```
+
+**3.** In the `server` block you use for Snappier, add this next to your
+existing `location /`:
+
+```nginx
+location = /SaveCatchup {
+    client_body_buffer_size 256k;
+    rewrite_by_lua_file /etc/nginx/lua/catchup-extend.lua;
+
+    # Repeat the proxy_* lines of your own "location /" here, for example:
+    proxy_pass http://127.0.0.1:7429;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Use `https://` in `proxy_pass` if your `location /` does.
+
+**4.** Check and reload:
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Download one catch-up and look in nginx's error log. `catchup-extend: 60 + 5
+min` means it worked. `no link found, not changed` means the request holds no
+link of the kind below, and the download has its normal length.
+
+Good to know:
+
+- It handles links of the form `/timeshift/<user>/<password>/<minutes>/<date>/`,
+  the usual Xtream Codes format.
+- It only works when the app connects through nginx, not directly to the
+  server's port.
+- The start time in the link is read as UTC. If your provider's clock is ahead
+  of UTC, a show that ended very recently can get fewer extra minutes.
+- This is a workaround, not a feature of Snappier Server. If a later version
+  adds its own catch-up padding, remove it, or you get both.
 
 </details>
 

@@ -52,10 +52,6 @@ services:
       USE_CURL_TO_DOWNLOAD: "${USE_CURL_TO_DOWNLOAD:-false}"
       DOWNLOAD_SPEED_LIMIT_MBS: "${DOWNLOAD_SPEED_LIMIT_MBS:-0}"
 
-      # Catch-up extension
-      CATCHUP_EXTENSION_ENABLED: "${CATCHUP_EXTENSION_ENABLED:-1}"
-      CATCHUP_BUFFER_MINUTES: "${CATCHUP_BUFFER_MINUTES:-5}"
-
       # Commercial detection on finished recordings (writes .edl sidecars).
       # The image builds its own comskip; these point Snappier at it.
       ENABLE_COMSKIP: "${ENABLE_COMSKIP:-false}"

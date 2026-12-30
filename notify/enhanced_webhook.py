@@ -998,8 +998,8 @@ def _probe_seconds(path):
 
     Blocking — call via asyncio.to_thread.  Used for *_completed notifications
     because the schedule/EPG window only describes what was *requested*: it
-    misses the ffmpeg-wrapper's catch-up buffer (CATCHUP_BUFFER_MINUTES) and
-    live-recording padding, so start/end arithmetic under-reports the file.
+    misses live-recording padding and catch-ups that were made longer, so
+    start/end arithmetic under-reports the file.
     """
     if not path:
         return None
